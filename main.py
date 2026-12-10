@@ -1,8 +1,19 @@
-import logging, random
+import logging, random, datetime, asyncio
 from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as K
 from telegram.ext import Application,CommandHandler,CallbackQueryHandler,ContextTypes
 from config import BOT_TOKEN,OWNER_ID
 from database import Database
+from world_systems_v9 import CONTINENTS, daily_offers, format_card
+from ai_world import NPCS, npc_reply, gemini_text
+from card_renderer import make_character_card
+from pet_renderer import make_pet_training_card
+from map_renderer import make_world_map
+from progression_v14 import grant_exp
+from world_engine_v16 import initialize_v16, npc_autonomy_worker
+from world_engine_v17 import initialize_v17, travel as world_travel, where as world_where
+from world_content_v18 import initialize_v18
+from world_content_v20 import hunt as world_hunt, bestiary as world_bestiary, daily_contract, accept_contract, craft as world_craft, prices as world_prices, event_worker, active_events, claim_contract, join_event, event_status, claim_event, record_explore, record_trade
+from world_content_v21 import initialize_v21, event_attack as world_event_attack
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 log=logging.getLogger('infinite_world'); db=Database()
@@ -10,9 +21,13 @@ RACES={'human':'انسان','demon':'شیطان‌زاد','elf':'الف','dragon
 CLASSES={'mage':'جادوگر','warrior':'جنگجو','archer':'کماندار','assassin':'قاتل'}
 
 def kb(rows): return K([[B(t,callback_data=d) for t,d in row] for row in rows])
-def home(): return kb([[('👤 شخصیت','profile'),('📊 وضعیت','status')],[('🧭 جهان','world'),('📜 مأموریت‌ها','quests')],[('⚔️ نبرد تمرینی','fight'),('🐾 همراه','pet')],[('🎒 کوله‌پشتی','bag'),('🏪 بازار','market')],[('🏰 گیلد','guild'),('⚔️ سیاه‌چال','dungeon')],[('🛡️ تجهیزات','equipment'),('🧪 ساخت آیتم','craft')],[('🏡 خانه','house'),('🧑‍🌾 مشاغل','jobs')],[('🏆 دستاوردها','achievements'),('🎁 جایزه روزانه','daily')],[('🧑‍🤝‍🧑 بازار بازیکنان','player_market'),('🗨️ NPCها','npc')],[('⚙️ تنظیمات','settings')]])
+def home(): return kb([[('👤 شخصیت','profile'),('📊 وضعیت','status')],[('🖼️ کارت گرافیکی','graphic_card')],[('🧭 جهان','world'),('📜 مأموریت‌ها','quests')],[('⚔️ نبرد تمرینی','fight'),('🐾 همراه','pet')],[('🎒 کوله‌پشتی','bag'),('🏪 بازار','market')],[('🏰 گیلد','guild'),('⚔️ سیاه‌چال','dungeon')],[('🛡️ تجهیزات','equipment'),('🧪 ساخت آیتم','craft')],[('🏡 خانه','house'),('🧑‍🌾 مشاغل','jobs')],[('✨ استعداد','talent'),('📖 مهارت‌ها','skills')],[('🌟 بیداری','awakening'),('🏆 دستاوردها','achievements')],[('🎁 جایزه روزانه','daily'),('🗨️ NPCها','npc')],[('🧑‍🤝‍🧑 بازار بازیکنان','player_market')],[('⚙️ تنظیمات','settings')]])
 def back(dest='home'): return kb([[('⬅️ بازگشت',dest)]])
+def duel_actions(duel_id):
+    return kb([[('⚔️ حمله عادی',f'duel:attack:{duel_id}'),('✨ مهارت‌ها',f'duel:skills:{duel_id}')],[('🛡️ دفاع',f'duel:guard:{duel_id}'),('📊 وضعیت',f'duel:status:{duel_id}')]])
 async def say(q,text,markup=None):
+    try: await q.answer()
+    except Exception: pass
     try: await q.edit_message_text(text,reply_markup=markup)
     except Exception: await q.message.reply_text(text,reply_markup=markup)
 async def start(u,c):
@@ -26,7 +41,7 @@ async def admin(u,c):
     async with db.pool.acquire() as con: count=await con.fetchval('SELECT COUNT(*) FROM players'); chars=await con.fetchval('SELECT COUNT(*) FROM players WHERE character_name IS NOT NULL')
     await u.message.reply_text(f'👑 پنل مالک\nکل کاربران: {count}\nشخصیت‌های ساخته‌شده: {chars}\nدیتابیس: متصل')
 async def on_cb(u,c):
-    q=u.callback_query; await q.answer(); uid=q.from_user.id; d=q.data or ''
+    q=u.callback_query; uid=q.from_user.id; d=q.data or ''
 
     if d.startswith('gwar:'):
         _, action, raw_id = d.split(':', 2)
@@ -42,13 +57,13 @@ async def on_cb(u,c):
                 """, uid, war["target_guild"])
                 if not is_leader:
                     return await q.answer("فقط رهبر گیلد مقصد می‌تواند پاسخ بدهد.", show_alert=True)
-                new_status = "accepted" if action == "accept" else "declined"
+                new_status = "active" if action == "accept" else "declined"
                 await con.execute(
-                    "UPDATE guild_wars SET status=$2,resolved_at=NOW() WHERE id=$1",
+                    "UPDATE guild_wars SET status=$2,resolved_at=CASE WHEN $2='declined' THEN NOW() ELSE NULL END, ends_at=CASE WHEN $2='active' THEN NOW()+INTERVAL '30 minutes' ELSE NULL END WHERE id=$1",
                     war_id, new_status
                 )
-        await q.answer("پیشنهاد پذیرفته شد." if action == "accept" else "پیشنهاد رد شد.")
-        msg = ("پیشنهاد جنگ ثبت شد؛ اجرای نبرد و تعیین نتیجه در نسخه بعدی اضافه می‌شود."
+        await q.answer("جنگ آغاز شد." if action == "accept" else "دعوت رد شد.")
+        msg = (f"جنگ گیلدی شماره {war_id} آغاز شد و ۳۰ دقیقه فرصت دارید. اعضا با /guildwar attack {war_id} یا defend/support {war_id} نقش تاکتیکی می‌گیرند."
                if action == "accept" else "دعوت جنگ گیلدی رد شد.")
         return await say(q, "⚔️ " + msg, back())
 
@@ -63,6 +78,126 @@ async def on_cb(u,c):
         return await say(q,f'✅ شخصیت ساخته شد\nنام: {name}\nنژاد: {RACES[race]}\nکلاس: {CLASSES[cls]}\nسطح: ۱',home())
     p=await db.player(uid)
     if not p or not p['character_name']: return await say(q,'ابتدا /start را بزن و شخصیت بساز.')
+
+    # V5 progression: talents, learnable class skills, active skill use and awakening.
+    if d == 'talent':
+        talent_data = {
+            'جادوگر': ('VOID SPARK', 'Rare', 'در نبرد تمرینی، آسیب جادویی پایه +۳.'),
+            'جنگجو': ('IRON HEART', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.'),
+            'کماندار': ('EAGLE SIGHT', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.'),
+            'قاتل': ('SHADOW TRACE', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.')
+        }
+        name, rarity, desc = talent_data.get(p['class_name'], talent_data['جادوگر'])
+        async with db.pool.acquire() as con:
+            await con.execute("""INSERT INTO player_talents(telegram_id,talent_name,rarity,description)
+              VALUES($1,$2,$3,$4) ON CONFLICT(telegram_id) DO NOTHING""", uid, name, rarity, desc)
+            row = await con.fetchrow('SELECT talent_name,rarity,description FROM player_talents WHERE telegram_id=$1', uid)
+        return await say(q, f"✨ استعداد ذاتی\nنام: {row['talent_name']}\nدرجه: {row['rarity']}\nاثر فعال: {row['description']}\n\nاستعداد ذاتی با کلاس فعلی هماهنگ است.", back())
+
+    if d == 'skills':
+        catalog = {
+            'جادوگر': [('arcane_bolt','گلوله آرکانی','۸ مانا','ضربه جادویی قوی'),('mana_guard','سپر مانا','۸ مانا','بازیابی ۱۸ HP')],
+            'جنگجو': [('heavy_strike','ضربه سنگین','۵ مانا','ضربه نزدیک‌برد قوی'),('guard_stance','حالت دفاعی','۵ مانا','بازیابی ۱۵ HP')],
+            'کماندار': [('precise_shot','تیر دقیق','۶ مانا','ضربه دوربرد دقیق'),('quick_step','گام سریع','۴ مانا','ضربه سریع و بازیابی ۸ HP')],
+            'قاتل': [('shadow_cut','برش سایه','۶ مانا','ضربه سریع'),('vanish','محو شدن','۵ مانا','ضربه و بازیابی ۱۰ HP')]
+        }
+        entries = catalog.get(p['class_name'], catalog['جادوگر'])
+        async with db.pool.acquire() as con:
+            learned = await con.fetch('SELECT skill_code,skill_name,skill_type FROM player_skills WHERE telegram_id=$1 ORDER BY learned_at', uid)
+            points = await con.fetchval('SELECT skill_points FROM players WHERE telegram_id=$1', uid)
+        known = {x['skill_code'] for x in learned}
+        buttons=[]
+        lines=[f"📖 مهارت‌های کلاس {p['class_name']}\nامتیاز قابل خرج: {points}\nمهارت‌های یادگرفته‌شده: {len(known)}\n"]
+        for code, name, cost, desc in entries:
+            lines.append(f"• {name} — {cost}\n  {desc} {'✅ یادگرفته‌شده' if code in known else '🔒 نیازمند ۱ امتیاز'}")
+            if code not in known:
+                buttons.append([(f'یادگیری: {name}', f'skill:learn:{code}')])
+            else:
+                buttons.append([(f'استفاده: {name}', f'skill:use:{code}')])
+        buttons += [[('⚔️ تمرین','fight')],[('⬅️ منو','home')]]
+        return await say(q, '\n'.join(lines), kb(buttons))
+
+    if d.startswith('skill:learn:'):
+        code=d.split(':',2)[2]
+        catalog = {
+            'جادوگر': {'arcane_bolt':('گلوله آرکانی','magic','ضربه جادویی قوی'), 'mana_guard':('سپر مانا','support','بازیابی ۱۸ HP')},
+            'جنگجو': {'heavy_strike':('ضربه سنگین','attack','ضربه نزدیک‌برد قوی'), 'guard_stance':('حالت دفاعی','support','بازیابی ۱۵ HP')},
+            'کماندار': {'precise_shot':('تیر دقیق','attack','ضربه دوربرد دقیق'), 'quick_step':('گام سریع','support','ضربه سریع و بازیابی ۸ HP')},
+            'قاتل': {'shadow_cut':('برش سایه','attack','ضربه سریع'), 'vanish':('محو شدن','support','ضربه و بازیابی ۱۰ HP')}
+        }
+        skill=catalog.get(p['class_name'],{}).get(code)
+        if not skill: return await q.answer('این مهارت برای کلاس تو نیست.', show_alert=True)
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                exists=await con.fetchval('SELECT 1 FROM player_skills WHERE telegram_id=$1 AND skill_code=$2',uid,code)
+                if exists: return await q.answer('این مهارت را قبلاً یاد گرفته‌ای.',show_alert=True)
+                points=await con.fetchval('SELECT skill_points FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                if points < 1: return await q.answer('امتیاز مهارت کافی نداری.',show_alert=True)
+                await con.execute('UPDATE players SET skill_points=skill_points-1 WHERE telegram_id=$1',uid)
+                await con.execute('INSERT INTO player_skills(telegram_id,skill_code,skill_name,skill_type,description) VALUES($1,$2,$3,$4,$5)',uid,code,*skill)
+        return await say(q,f'✅ مهارت «{skill[0]}» یاد گرفته شد.\nحالا می‌توانی از صفحه مهارت‌ها یا هنگام تمرین از آن استفاده کنی.',back('skills'))
+
+    if d.startswith('skill:use:'):
+        code=d.split(':',2)[2]
+        costs={'arcane_bolt':8,'mana_guard':8,'heavy_strike':5,'guard_stance':5,'precise_shot':6,'quick_step':4,'shadow_cut':6,'vanish':5}
+        heal={'mana_guard':18,'guard_stance':15,'quick_step':8,'vanish':10}
+        base={'arcane_bolt':18,'heavy_strike':17,'precise_shot':16,'quick_step':13,'shadow_cut':19,'vanish':15,'mana_guard':0,'guard_stance':0}
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                known=await con.fetchval('SELECT 1 FROM player_skills WHERE telegram_id=$1 AND skill_code=$2',uid,code)
+                if not known: return await q.answer('ابتدا این مهارت را یاد بگیر.',show_alert=True)
+                cur=await con.fetchrow('SELECT hp,max_hp,mp FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                cost=costs[code]
+                if cur['mp']<cost: return await q.answer(f'برای این مهارت {cost} مانا لازم است.',show_alert=True)
+                newhp=min(cur['max_hp'],cur['hp']+heal.get(code,0))
+                newmp=cur['mp']-cost
+                damage=0
+                if base[code]:
+                    stat=p['int_stat'] if code=='arcane_bolt' else (p['agi'] if code in ('precise_shot','quick_step','shadow_cut','vanish') else p['str_stat'])
+                    damage=base[code]+stat+3
+                    awake=await con.fetchval('SELECT stage FROM player_awakening WHERE telegram_id=$1',uid) or 0
+                    if awake: damage=int(damage*1.2)
+                    enemy_hp=random.randint(20,35)
+                    won=damage>=enemy_hp
+                    if won:
+                        await con.execute('UPDATE players SET hp=$2,mp=$3,gold=gold+12 WHERE telegram_id=$1',uid,newhp,newmp)
+                        await grant_exp(con,uid,20)
+                    else:
+                        newhp=max(1,newhp-random.randint(2,7))
+                        await con.execute('UPDATE players SET hp=$2,mp=$3 WHERE telegram_id=$1',uid,newhp,newmp)
+                        await grant_exp(con,uid,8)
+                else:
+                    won=None
+                    await con.execute('UPDATE players SET hp=$2,mp=$3 WHERE telegram_id=$1',uid,newhp,newmp)
+        if won is True: result=f'🏆 مهارت با {damage} آسیب موفق شد؛ موجود تمرینی شکست خورد.\n+۱۲ طلا | +۲۰ تجربه'
+        elif won is False: result=f'⚔️ مهارت {damage} آسیب وارد کرد، اما موجود تمرینی باقی ماند.\n+۸ تجربه'
+        else: result=f'🛡️ مهارت پشتیبانی اجرا شد.\nHP اکنون: {newhp}/{cur["max_hp"]}'
+        return await say(q, f'{result}\nمانای باقی‌مانده: {newmp}', kb([[('📖 مهارت‌ها','skills')],[('⚔️ تمرین','fight')],[('⬅️ منو','home')]]))
+
+    if d == 'awakening':
+        async with db.pool.acquire() as con:
+            row=await con.fetchrow('SELECT level,gold FROM players WHERE telegram_id=$1',uid)
+            cores=await con.fetchval("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='awakening_core'",uid) or 0
+            aw=await con.fetchval('SELECT stage FROM player_awakening WHERE telegram_id=$1',uid) or 0
+        if aw:
+            return await say(q,f'🌟 بیداری فعال است\nمرحله: {aw}\nاثر: ۲۰٪ افزایش آسیب مهارت‌های تهاجمی در تمرین.',back())
+        ready=row['level']>=10 and row['gold']>=100 and cores>=3
+        text=f"🌟 بیداری نخست\nسطح: {row['level']}/10 {'✅' if row['level']>=10 else '❌'}\nطلا: {row['gold']}/100 {'✅' if row['gold']>=100 else '❌'}\nهسته بیداری: {cores}/3 {'✅' if cores>=3 else '❌'}"
+        buttons=[[('🌟 فعال‌سازی بیداری','awakening:activate')]] if ready else []
+        buttons.append([('⬅️ منو','home')])
+        return await say(q,text,kb(buttons))
+
+    if d == 'awakening:activate':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                row=await con.fetchrow('SELECT level,gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                core=await con.fetchrow("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='awakening_core' FOR UPDATE",uid)
+                if row['level']<10 or row['gold']<100 or not core or core['quantity']<3:
+                    return await q.answer('شرایط بیداری کامل نیست.',show_alert=True)
+                await con.execute('UPDATE players SET gold=gold-100 WHERE telegram_id=$1',uid)
+                await con.execute("UPDATE inventory SET quantity=quantity-3 WHERE telegram_id=$1 AND item_code='awakening_core'",uid)
+                await con.execute('INSERT INTO player_awakening(telegram_id,stage,awakened_at) VALUES($1,1,NOW()) ON CONFLICT(telegram_id) DO UPDATE SET stage=1,awakened_at=NOW()',uid)
+        return await say(q,'🌟 بیداری نخست فعال شد!\nاز این پس مهارت‌های تهاجمی در تمرین ۲۰٪ آسیب بیشتری دارند.',back())
     if d=='player_market':
         async with db.pool.acquire() as con:
             rows=await con.fetch("SELECT id,item_name,quantity,price,seller_id FROM market_listings WHERE status='active' AND seller_id<>$1 ORDER BY created_at DESC LIMIT 10",uid)
@@ -89,7 +224,7 @@ async def on_cb(u,c):
                 await con.execute("UPDATE market_listings SET status='sold' WHERE id=$1",listing_id)
         return await say(q,f"✅ خرید انجام شد: {row['item_name']} × {row['quantity']}\nپرداخت: {total} طلا",back('player_market'))
     if d=='npc':
-        return await say(q,'🗨️ ساکنان دهکده\nبا کدام شخصیت صحبت می‌کنی؟',kb([[('👨‍🌾 کشاورز','npc:farmer'),('🧙 کتابدار','npc:librarian')],[('🛒 تاجر','npc:merchant'),('🛡️ نگهبان','npc:guard')],[('⬅️ منو','home')]]))
+        return await say(q,'🗨️ ساکنان دهکده\nبا کدام شخصیت صحبت می‌کنی؟',kb([[('👨‍🌾 کشاورز','npc:farmer'),('🧙 کتابدار','npc:librarian')],[('🛒 تاجر','npc:merchant'),('🛡️ نگهبان','npc:guard')],[('🛒 بازار NPC','npcmarket')],[('⬅️ منو','home')]]))
     if d.startswith('npc:'):
         code=d.split(':',1)[1]
         dialogue={
@@ -101,17 +236,30 @@ async def on_cb(u,c):
         name,line,topic=dialogue[code]
         async with db.pool.acquire() as con: await con.execute('INSERT INTO npc_dialogue_log(telegram_id,npc_code,topic) VALUES($1,$2,$3)',uid,code,topic)
         return await say(q,f'🗨️ {name}:\n«{line}»',kb([[('💬 دوباره صحبت کن',f'npc:{code}')],[('⬅️ ساکنان','npc')]]))
+    if d=='graphic_card':
+        async with db.pool.acquire() as con:
+            wr=await con.fetchrow("SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
+            pet=await con.fetchrow('SELECT name,rank,level FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id DESC LIMIT 1',uid)
+        path=make_character_card(p,dict(wr) if wr else None,dict(pet) if pet else None)
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🌌 INFINITE WORLD — کارت گرافیکی شخصیت')
+        return await q.answer('کارت ساخته شد.')
+    if d=='npcmarket':
+        async with db.pool.acquire() as con: rows=await con.fetch('SELECT item_code,item_name,stock,base_price FROM npc_market_stock ORDER BY item_code')
+        lines=['🛒 بازار NPC — قیمت با کم‌شدن موجودی افزایش می‌یابد.']
+        for r in rows: lines.append(f"{r['item_code']} — {r['item_name']} | موجودی {r['stock']} | قیمت پایه {r['base_price']} طلا")
+        lines.append('خرید: /npcbuy item_code تعداد')
+        return await say(q,'\n'.join(lines),back('npc'))
     if d.startswith('duel:accept:'):
         duel_id=int(d.rsplit(':',1)[1])
         async with db.pool.acquire() as con:
             async with con.transaction():
                 duel=await con.fetchrow("SELECT * FROM pvp_duels WHERE id=$1 FOR UPDATE",duel_id)
                 if not duel or duel['target_id']!=uid or duel['status']!='pending': return await q.answer('دعوت معتبر یا فعال نیست.',show_alert=True)
-                a=await con.fetchrow('SELECT max_hp FROM players WHERE telegram_id=$1',duel['challenger_id'])
-                b=await con.fetchrow('SELECT max_hp FROM players WHERE telegram_id=$1',duel['target_id'])
+                a=await con.fetchrow('SELECT max_hp,max_mp FROM players WHERE telegram_id=$1',duel['challenger_id'])
+                b=await con.fetchrow('SELECT max_hp,max_mp FROM players WHERE telegram_id=$1',duel['target_id'])
                 await con.execute("UPDATE pvp_duels SET status='active' WHERE id=$1",duel_id)
-                await con.execute('INSERT INTO duel_turns(duel_id,turn_owner,challenger_hp,target_hp,challenger_max_hp,target_max_hp) VALUES($1,$2,$3,$4,$3,$4)',duel_id,duel['challenger_id'],a['max_hp'],b['max_hp'])
-        try: await c.bot.send_message(duel['challenger_id'],'⚔️ حریفت دعوت را پذیرفت! نوبت توست.',reply_markup=kb([[('حمله','duel:attack:'+str(duel_id))]]))
+                await con.execute('''INSERT INTO duel_turns(duel_id,turn_owner,challenger_hp,target_hp,challenger_max_hp,target_max_hp,challenger_mp,target_mp,challenger_max_mp,target_max_mp) VALUES($1,$2,$3,$4,$3,$4,$5,$6,$5,$6)''',duel_id,duel['challenger_id'],a['max_hp'],b['max_hp'],a['max_mp'],b['max_mp'])
+        try: await c.bot.send_message(duel['challenger_id'],'⚔️ حریفت دعوت را پذیرفت! نوبت توست.',reply_markup=duel_actions(duel_id))
         except Exception: pass
         return await say(q,'⚔️ مبارزه آغاز شد. نوبت حریف است.',kb([[('وضعیت مبارزه',f'duel:status:{duel_id}')]]))
     if d.startswith('duel:decline:'):
@@ -124,7 +272,91 @@ async def on_cb(u,c):
         async with db.pool.acquire() as con:
             row=await con.fetchrow('SELECT d.*,t.* FROM pvp_duels d JOIN duel_turns t ON t.duel_id=d.id WHERE d.id=$1 AND (d.challenger_id=$2 OR d.target_id=$2)',duel_id,uid)
         if not row: return await q.answer('مبارزه پیدا نشد.',show_alert=True)
-        return await say(q,f"⚔️ وضعیت مبارزه\nHP بازیکن اول: {row['challenger_hp']}\nHP بازیکن دوم: {row['target_hp']}\nنوبت: {row['turn_owner']}",back())
+        return await say(q,f"⚔️ وضعیت مبارزه\nHP بازیکن اول: {row['challenger_hp']} | MP: {row['challenger_mp']}\nHP بازیکن دوم: {row['target_hp']} | MP: {row['target_mp']}\nنوبت: {row['turn_owner']}",duel_actions(duel_id) if row['turn_owner']==uid else back())
+    if d.startswith('duel:skills:'):
+        duel_id=int(d.rsplit(':',1)[1])
+        async with db.pool.acquire() as con:
+            duel=await con.fetchrow("SELECT d.status,t.turn_owner FROM pvp_duels d JOIN duel_turns t ON t.duel_id=d.id WHERE d.id=$1 AND (d.challenger_id=$2 OR d.target_id=$2)",duel_id,uid)
+            if not duel or duel['status']!='active': return await q.answer('مبارزه فعال نیست.',show_alert=True)
+            if duel['turn_owner']!=uid: return await q.answer('الان نوبت تو نیست.',show_alert=True)
+            skills=await con.fetch('SELECT skill_code,skill_name FROM player_skills WHERE telegram_id=$1 ORDER BY learned_at',uid)
+        buttons=[[(f'✨ {r["skill_name"]}',f'duel:skill:{duel_id}:{r["skill_code"]}')] for r in skills]
+        buttons.append([('⬅️ بازگشت',f'duel:status:{duel_id}')])
+        return await say(q,'✨ مهارت‌های یادگرفته‌شده؛ یک مهارت را برای این نوبت انتخاب کن:',kb(buttons))
+
+    if d.startswith('duel:guard:'):
+        duel_id=int(d.rsplit(':',1)[1]); notify=None
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                row=await con.fetchrow("SELECT d.*,t.* FROM pvp_duels d JOIN duel_turns t ON t.duel_id=d.id WHERE d.id=$1 FOR UPDATE OF d,t",duel_id)
+                if not row or row['status']!='active': return await q.answer('مبارزه فعال نیست.',show_alert=True)
+                if row['turn_owner']!=uid: return await q.answer('الان نوبت تو نیست.',show_alert=True)
+                if uid==row['challenger_id']:
+                    await con.execute('UPDATE duel_turns SET challenger_guard=TRUE,turn_owner=$2,turn_no=turn_no+1 WHERE duel_id=$1',duel_id,row['target_id']); notify=row['target_id']
+                else:
+                    await con.execute('UPDATE duel_turns SET target_guard=TRUE,turn_owner=$2,turn_no=turn_no+1 WHERE duel_id=$1',duel_id,row['challenger_id']); notify=row['challenger_id']
+        try: await c.bot.send_message(notify,'🛡️ حریف دفاع گرفته؛ آسیب حمله بعدی به او کمتر می‌شود.',reply_markup=duel_actions(duel_id))
+        except Exception: pass
+        return await say(q,'🛡️ دفاع فعال شد؛ نوبت حریف است.',back())
+
+    if d.startswith('duel:skill:'):
+        parts=d.split(':',3)
+        if len(parts)!=4: return await q.answer('درخواست مهارت نامعتبر است.',show_alert=True)
+        duel_id=int(parts[2]); code=parts[3]; notify=None; outcome=''
+        defs={'arcane_bolt':(8,21,'attack','int_stat'),'mana_guard':(8,0,'heal','none'),'heavy_strike':(5,20,'attack','str_stat'),'guard_stance':(5,0,'heal','none'),'precise_shot':(6,19,'attack','agi'),'quick_step':(4,13,'attack_heal','agi'),'shadow_cut':(6,22,'attack','agi'),'vanish':(5,16,'attack_heal','agi')}
+        if code not in defs: return await q.answer('مهارت ناشناخته است.',show_alert=True)
+        cost,power,kind,statkey=defs[code]
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                row=await con.fetchrow("SELECT d.*,t.* FROM pvp_duels d JOIN duel_turns t ON t.duel_id=d.id WHERE d.id=$1 FOR UPDATE OF d,t",duel_id)
+                if not row or row['status']!='active': return await q.answer('مبارزه فعال نیست.',show_alert=True)
+                if row['turn_owner']!=uid: return await q.answer('الان نوبت تو نیست.',show_alert=True)
+                if not await con.fetchval('SELECT 1 FROM player_skills WHERE telegram_id=$1 AND skill_code=$2',uid,code): return await q.answer('این مهارت را یاد نگرفته‌ای.',show_alert=True)
+                actor=await con.fetchrow('SELECT str_stat,agi,int_stat FROM players WHERE telegram_id=$1',uid)
+                if uid==row['challenger_id']:
+                    mymp=row['challenger_mp']; myhp=row['challenger_hp']; enemyhp=row['target_hp']; enemyguard=row['target_guard']; mymax=row['challenger_max_hp']; nextowner=row['target_id']; chmp=row['challenger_mp']; tmp=row['target_mp']; chguard=row['challenger_guard']; tguard=row['target_guard']
+                else:
+                    mymp=row['target_mp']; myhp=row['target_hp']; enemyhp=row['challenger_hp']; enemyguard=row['challenger_guard']; mymax=row['target_max_hp']; nextowner=row['challenger_id']; chmp=row['challenger_mp']; tmp=row['target_mp']; chguard=row['challenger_guard']; tguard=row['target_guard']
+                if mymp<cost: return await q.answer(f'مانای کافی نداری؛ نیاز: {cost}.',show_alert=True)
+                mymp-=cost; damage=0
+                if kind in ('attack','attack_heal'):
+                    damage=max(1,power+actor[statkey]+random.randint(0,4))
+                    awake=await con.fetchval('SELECT stage FROM player_awakening WHERE telegram_id=$1',uid) or 0
+                    if awake: damage=int(damage*1.2)
+                    talent=await con.fetchval('SELECT talent_name FROM player_talents WHERE telegram_id=$1',uid)
+                    expected={'VOID SPARK':'arcane_bolt','IRON HEART':'heavy_strike','EAGLE SIGHT':'precise_shot','SHADOW TRACE':'shadow_cut'}
+                    if any(talent==t and code==sk for t,sk in expected.items()): damage+=2
+                    if enemyguard: damage=max(1,int(damage*0.6))
+                    enemyhp=max(0,enemyhp-damage)
+                    if kind=='attack_heal': myhp=min(mymax,myhp+8)
+                    if uid==row['challenger_id']: tguard=False
+                    else: chguard=False
+                else:
+                    myhp=min(mymax,myhp+(18 if code=='mana_guard' else 15))
+                if uid==row['challenger_id']: chp=myhp; thp=enemyhp; chmp=mymp; tguard=False if kind in ('attack','attack_heal') else tguard
+                else: chp=enemyhp; thp=myhp; tmp=mymp; chguard=False if kind in ('attack','attack_heal') else chguard
+                if chp<=0 or thp<=0:
+                    winner=row['target_id'] if chp<=0 else row['challenger_id']; loser=row['challenger_id'] if winner==row['target_id'] else row['target_id']
+                    await con.execute("UPDATE pvp_duels SET status='finished',winner_id=$2 WHERE id=$1",duel_id,winner)
+                    await con.execute('UPDATE players SET gold=gold+25,pvp_wins=pvp_wins+1 WHERE telegram_id=$1',winner)
+                    await grant_exp(con,winner,20)
+                    await con.execute('UPDATE players SET pvp_losses=pvp_losses+1 WHERE telegram_id=$1',loser)
+                    bounty_rows=await con.fetch("UPDATE player_bounties SET status='claimed' WHERE target_id=$1 AND status='open' RETURNING reward",loser)
+                    bounty_total=sum(int(x['reward']) for x in bounty_rows)
+                    if bounty_total:
+                        await con.execute('UPDATE players SET gold=gold+$2 WHERE telegram_id=$1',winner,bounty_total)
+                    notify=winner
+                else: await con.execute('UPDATE duel_turns SET turn_owner=$2,turn_no=turn_no+1 WHERE duel_id=$1',duel_id,nextowner); notify=nextowner
+                await con.execute('UPDATE duel_turns SET challenger_hp=$2,target_hp=$3,challenger_mp=$4,target_mp=$5,challenger_guard=$6,target_guard=$7,updated_at=NOW() WHERE duel_id=$1',duel_id,chp,thp,chmp,tmp,chguard,tguard)
+                outcome=f'{damage} آسیب وارد شد.' if damage else f'HP تو به {myhp} رسید.'
+        if chp<=0 or thp<=0:
+            try: await c.bot.send_message(notify,'🏆 پیروزی در مبارزه! +۲۵ طلا و +۲۰ تجربه.')
+            except Exception: pass
+            return await say(q,'🏁 مبارزه تمام شد.',back())
+        try: await c.bot.send_message(notify,f'⚔️ نوبت توست؛ {outcome}',reply_markup=duel_actions(duel_id))
+        except Exception: pass
+        return await say(q,f'✅ مهارت اجرا شد؛ {outcome}\nمانای باقی‌مانده: {mymp}',back())
+
     if d.startswith('duel:attack:'):
         duel_id=int(d.rsplit(':',1)[1]); notify=None
         async with db.pool.acquire() as con:
@@ -135,16 +367,25 @@ async def on_cb(u,c):
                 from random import randint
                 damage=randint(8,16)
                 if uid==row['challenger_id']:
+                    if row['target_guard']: damage=max(1,int(damage*0.6))
                     hp=max(0,row['target_hp']-damage); next_owner=row['target_id']; chp=row['challenger_hp']; thp=hp
+                    await con.execute('UPDATE duel_turns SET target_guard=FALSE WHERE duel_id=$1',duel_id)
                 else:
+                    if row['challenger_guard']: damage=max(1,int(damage*0.6))
                     hp=max(0,row['challenger_hp']-damage); next_owner=row['challenger_id']; chp=hp; thp=row['target_hp']
+                    await con.execute('UPDATE duel_turns SET challenger_guard=FALSE WHERE duel_id=$1',duel_id)
                 if chp<=0 or thp<=0:
                     winner=row['target_id'] if chp<=0 else row['challenger_id']
                     await con.execute("UPDATE pvp_duels SET status='finished',winner_id=$2 WHERE id=$1",duel_id,winner)
-                    await con.execute('UPDATE players SET gold=gold+25,exp=exp+20 WHERE telegram_id=$1',winner)
+                    await con.execute('UPDATE players SET gold=gold+25 WHERE telegram_id=$1',winner)
+                    await grant_exp(con,winner,20)
                     loser=row['target_id'] if winner==row['challenger_id'] else row['challenger_id']
                     await con.execute('UPDATE players SET pvp_wins=pvp_wins+1 WHERE telegram_id=$1',winner)
                     await con.execute('UPDATE players SET pvp_losses=pvp_losses+1 WHERE telegram_id=$1',loser)
+                    bounty_rows=await con.fetch("UPDATE player_bounties SET status='claimed' WHERE target_id=$1 AND status='open' RETURNING reward",loser)
+                    bounty_total=sum(int(x['reward']) for x in bounty_rows)
+                    if bounty_total:
+                        await con.execute('UPDATE players SET gold=gold+$2 WHERE telegram_id=$1',winner,bounty_total)
                     await con.execute('UPDATE duel_turns SET challenger_hp=$2,target_hp=$3,updated_at=NOW() WHERE duel_id=$1',duel_id,chp,thp)
                     notify=winner
                 else:
@@ -154,30 +395,68 @@ async def on_cb(u,c):
             try: await c.bot.send_message(notify,'🏆 پیروزی در مبارزه! پاداش: ۲۵ طلا و ۲۰ تجربه.')
             except Exception: pass
             return await say(q,'🏁 مبارزه تمام شد!',back())
-        try: await c.bot.send_message(notify,'⚔️ نوبت توست!',reply_markup=kb([[('حمله','duel:attack:'+str(duel_id))],[('وضعیت',f'duel:status:{duel_id}')]]))
+        try: await c.bot.send_message(notify,'⚔️ نوبت توست!',reply_markup=duel_actions(duel_id))
         except Exception: pass
         return await say(q,f'⚔️ ضربه وارد شد: {damage} آسیب. نوبت حریف است.',kb([[('وضعیت مبارزه',f'duel:status:{duel_id}')]]))
+    if d=='fight:basic':
+        enemy=random.randint(20,35)
+        damage=max(1,p['str_stat']+random.randint(2,8))
+        hp=max(1,p['hp']-random.randint(2,7))
+        win=damage>=enemy
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,hp)
+                if win:
+                    await con.execute('UPDATE players SET gold=gold+15 WHERE telegram_id=$1',uid)
+                    await grant_exp(con,uid,25)
+                else:
+                    await grant_exp(con,uid,8)
+        result='🏆 پیروزی با حمله عادی! +۲۵ تجربه | +۱۵ طلا' if win else '⚔️ موجود تمرینی باقی ماند. +۸ تجربه'
+        return await say(q,f'{result}\nHP باقی‌مانده: {hp}',kb([[('⚔️ انتخاب حرکت','fight')],[('⬅️ منو','home')]]))
+
     if d=='pet:train':
         async with db.pool.acquire() as con:
             async with con.transaction():
                 pet=await con.fetchrow('SELECT * FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1 FOR UPDATE',uid)
                 wallet=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
                 if not pet: return await q.answer('همراه فعالی نداری.',show_alert=True)
-                if wallet['gold']<20: return await q.answer('۲۰ طلا برای تمرین لازم است.',show_alert=True)
+                if not wallet or wallet['gold']<20: return await q.answer('۲۰ طلا برای تمرین لازم است.',show_alert=True)
                 await con.execute('UPDATE players SET gold=gold-20 WHERE telegram_id=$1',uid)
-                await con.execute('UPDATE companions SET xp=xp+25,level=CASE WHEN xp+25>=level*100 THEN level+1 ELSE level END,bond=LEAST(100,bond+5) WHERE id=$1',pet['id'])
-        return await say(q,'🐾 تمرین همراه انجام شد؛ ۲۵ تجربه و ۵ صمیمیت دریافت کرد.',back('pet'))
+                new_xp=int(pet['xp'])+25
+                new_level=int(pet['level'])
+                while new_xp >= new_level*100:
+                    new_xp -= new_level*100
+                    new_level += 1
+                await con.execute('UPDATE companions SET xp=$2,level=$3,bond=LEAST(100,bond+5) WHERE id=$1',pet['id'],new_xp,new_level)
+                updated=await con.fetchrow('SELECT * FROM companions WHERE id=$1',pet['id'])
+                remaining_gold=wallet['gold']-20
+        image_path=make_pet_training_card(dict(updated),gold=remaining_gold)
+        caption=(f"🏋️ تمرین همراه با موفقیت انجام شد!\n"
+                 f"🐾 {updated['name']} — {updated['species']}\n"
+                 f"⭐ سطح: {updated['level']} | رتبه: {updated['rank']}\n"
+                 f"✨ تجربه: {updated['xp']} | صمیمیت: {updated['bond']}/100\n"
+                 f"💰 هزینه: ۲۰ طلا | موجودی: {remaining_gold} طلا")
+        await q.answer('تمرین انجام شد!')
+        with open(image_path,'rb') as photo:
+            await q.message.reply_photo(photo=photo,caption=caption,reply_markup=back('pet'))
+        return
     if d=='pet:evolve':
         async with db.pool.acquire() as con:
             async with con.transaction():
                 pet=await con.fetchrow("SELECT * FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1 FOR UPDATE",uid)
                 core=await con.fetchrow("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='evolution_core' FOR UPDATE",uid)
                 if not pet: return await q.answer('همراه فعالی نداری.',show_alert=True)
-                if pet['rank']!='E' or pet['level']<10 or pet['bond']<60 or not core or core['quantity']<1:
-                    return await q.answer('شرایط تکامل: رتبه E، سطح ۱۰، صمیمیت ۶۰ و یک هسته تکامل.',show_alert=True)
-                await con.execute("UPDATE inventory SET quantity=quantity-1 WHERE telegram_id=$1 AND item_code='evolution_core'",uid)
-                await con.execute("UPDATE companions SET rank='D',evolution='اسلایم درخشان' WHERE id=$1",pet['id'])
-        return await say(q,'✨ همراهت به رتبه D تکامل یافت!',back('pet'))
+                path=[('E','D',10,60,1,'همراه درخشان'),('D','C',20,80,2,'همراه بلورین'),('C','B',30,85,3,'همراه کهن'),('B','A',40,90,4,'همراه اسطوره‌ای'),('A','S',50,95,5,'همراه افسانه‌ای'),('S','SS',60,98,6,'همراه سلطنتی'),('SS','EX',70,100,8,'همراه فراجهانی')]
+                step=next((x for x in path if x[0]==pet['rank']),None)
+                if not step: return await q.answer('این همراه به بالاترین رتبه رسیده است.',show_alert=True)
+                old,newrank,level_req,bond_req,cost,evo_name=step
+                if pet['level']<level_req or pet['bond']<bond_req or not core or core['quantity']<cost:
+                    return await q.answer(f'شرایط تکامل {newrank}: سطح {level_req}، صمیمیت {bond_req} و {cost} هسته تکامل.',show_alert=True)
+                await con.execute("UPDATE inventory SET quantity=quantity-$2 WHERE telegram_id=$1 AND item_code='evolution_core'",uid,cost)
+                await con.execute('UPDATE companions SET rank=$2,evolution=$3 WHERE id=$1',pet['id'],newrank,evo_name)
+                await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'evolved',$3)",pet['id'],uid,f'{old}->{newrank}')
+                result=f'✨ همراهت از رتبه {old} به {newrank} تکامل یافت: {evo_name}!'
+        return await say(q,result,back('pet'))
 
     if d=='home': return await say(q,'🌌 منوی INFINITE WORLD',home())
     if d=='profile': return await say(q,f"👤 {p['character_name']}\nنژاد: {p['race']}\nکلاس: {p['class_name']}\nسطح: {p['level']}\nعنوان: {p['title'] or 'بدون عنوان'}",back())
@@ -198,7 +477,12 @@ async def on_cb(u,c):
         return await say(q,f"🧭 به {r['name']} رسیدی.\n{r['description']}\nرتبه خطر: {r['danger']}",kb([[('🔎 اکتشاف','explore')],[('🗺️ نقشه','world')],[('⬅️ منو','home')]]))
     if d=='explore':
         w=await db.world(uid); event=random.choice(['🌿 چند گیاه دارویی پیدا کردی.','🐾 ردپای موجودی ناشناس دیدی.','🧭 مسیر فرعی تازه‌ای روی نقشه‌ات ثبت شد.','🪨 مقداری سنگ معدنی پیدا کردی.','🍃 منطقه آرام بود و چیز خاصی پیدا نکردی.'])
-        if 'گیاه' in event: await db.add_item(uid,'herb','گیاه دارویی',1)
+        if 'گیاه' in event:
+            await db.add_item(uid,'herb','گیاه دارویی',1)
+            async with db.pool.acquire() as con:
+                await con.execute("UPDATE player_dynamic_quests SET progress=LEAST(progress+1,goal),status=CASE WHEN progress+1>=goal THEN 'completed' ELSE status END WHERE telegram_id=$1 AND objective='gather_herb' AND status='active' AND offer_date=CURRENT_DATE",uid)
+        async with db.pool.acquire() as con:
+            await con.execute("UPDATE player_dynamic_quests SET progress=LEAST(progress+1,goal),status=CASE WHEN progress+1>=goal THEN 'completed' ELSE status END WHERE telegram_id=$1 AND objective='explore' AND status='active' AND offer_date=CURRENT_DATE",uid)
         await db.event_progress(uid,'first_steps',1); await db.event_progress(uid,'deep_explorer',1)
         return await say(q,f"🔎 اکتشاف در {w['name']}\n\n{event}",kb([[('🔎 دوباره','explore')],[('🗺️ نقشه','world')],[('⬅️ منو','home')]]))
     if d=='quests':
@@ -214,22 +498,31 @@ async def on_cb(u,c):
         async with db.pool.acquire() as con: await con.execute('INSERT INTO player_quests(telegram_id,quest_code) VALUES($1,$2) ON CONFLICT DO NOTHING',uid,code)
         return await say(q,'✅ مأموریت پذیرفته شد.',kb([[('📜 مأموریت‌ها','quests')],[('⬅️ منو','home')]]))
     if d=='fight':
+        async with db.pool.acquire() as con:
+            learned=await con.fetch('SELECT skill_code,skill_name FROM player_skills WHERE telegram_id=$1 ORDER BY learned_at',uid)
+        if learned:
+            buttons=[[(f'⚡ {r["skill_name"]}',f'skill:use:{r["skill_code"]}')] for r in learned]
+            buttons.append([('⚔️ حمله عادی','fight:basic')])
+            buttons.append([('⬅️ منو','home')])
+            return await say(q,'⚔️ انتخاب حرکت\nیک مهارت یا حمله عادی را انتخاب کن:',kb(buttons))
         enemy=random.randint(20,35); damage=max(1,p['str_stat']+random.randint(2,8)); hp=max(0,p['hp']-random.randint(3,10))
         if damage>=enemy:
             async with db.pool.acquire() as con:
-                await con.execute('UPDATE players SET exp=exp+25,gold=gold+15,hp=$2 WHERE telegram_id=$1',uid,hp)
+                await con.execute('UPDATE players SET gold=gold+15,hp=$2 WHERE telegram_id=$1',uid,hp)
+                await grant_exp(con,uid,25)
                 await con.execute("UPDATE player_quests SET progress=LEAST(progress+1,(SELECT goal FROM quests WHERE code='forest_patrol')) WHERE telegram_id=$1 AND quest_code='forest_patrol' AND completed=FALSE",uid)
             msg=f'⚔️ پیروزی!\nموجود تمرینی شکست خورد.\n+۲۵ تجربه | +۱۵ طلا\nHP باقی‌مانده: {hp}'
         else:
             async with db.pool.acquire() as con: await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,hp)
             msg=f'⚔️ نبرد تمام شد؛ موجود فرار کرد.\nHP باقی‌مانده: {hp}'
         return await say(q,msg,kb([[('⚔️ نبرد دوباره','fight')],[('📊 وضعیت','status')],[('⬅️ منو','home')]]))
+    if d=='pet_manage': return await say(q,'مدیریت همراهان:\n/petlist — فهرست\n/petcapture — اهلی‌سازی (۵۰ طلا)\n/petname ID نام — تغییر نام\n/petactive ID — فعال‌سازی',back('pet'))
     if d=='pet':
         async with db.pool.acquire() as con: pets=await con.fetch('SELECT * FROM companions WHERE telegram_id=$1 ORDER BY id',uid)
         if not pets:
             async with db.pool.acquire() as con: await con.execute("INSERT INTO companions(telegram_id,name,species) VALUES($1,'اسلایم سبز','اسلایم')",uid)
             return await say(q,'🐾 یک اسلایم سبز به گروهت پیوست!\nرتبه E | سطح ۱',back())
-        return await say(q,'🐾 همراهان:\n'+'\n'.join(f"{x['name']} — {x['species']} | رتبه {x['rank']} | سطح {x['level']} | صمیمیت {x['bond']}" for x in pets),kb([[('🏋️ تمرین همراه (۲۰ طلا)','pet:train')],[('✨ تکامل همراه','pet:evolve')],[('⬅️ منو','home')]]))
+        return await say(q,'🐾 همراهان:\n'+'\n'.join(f"{x['name']} — {x['species']} | رتبه {x['rank']} | سطح {x['level']} | صمیمیت {x['bond']}" for x in pets),kb([[('🏋️ تمرین همراه (۲۰ طلا)','pet:train')],[('✨ تکامل همراه','pet:evolve')],[('📋 مدیریت همراهان','pet_manage')],[('⬅️ منو','home')]]))
     if d=='market':
         return await say(q,'🏪 بازار\nفعلاً بازارچه NPC فعال است:\n🧪 معجون کوچک — ۲۰ طلا\n🌿 گیاه دارویی — ۱۰ طلا',kb([[('خرید معجون (۲۰ طلا)','buy:potion')],[('خرید گیاه (۱۰ طلا)','buy:herb')],[('⬅️ بازگشت','home')]]))
     if d.startswith('buy:'):
@@ -277,28 +570,88 @@ async def on_cb(u,c):
         async with db.pool.acquire() as con:
             async with con.transaction():
                 row=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
-                if row['gold']<10: return await q.answer('۱۰ طلا لازم داری.',show_alert=True)
+                membership=await con.fetchrow('SELECT guild_id FROM guild_members WHERE telegram_id=$1',uid)
+                if not membership:
+                    return await q.answer('برای کمک مالی باید عضو گیلد باشی.',show_alert=True)
+                if not row or row['gold']<10:
+                    return await q.answer('۱۰ طلا لازم داری.',show_alert=True)
                 await con.execute('UPDATE players SET gold=gold-10 WHERE telegram_id=$1',uid)
-        return await say(q,'🎁 ۱۰ طلا به خزانه گیلد کمک شد.',back('guild'))
+                await con.execute('UPDATE guilds SET treasury=treasury+10 WHERE id=$1',membership['guild_id'])
+                await con.execute("INSERT INTO audit_log(actor_id,action,details) VALUES($1,'guild_donation',jsonb_build_object('guild_id',$2,'amount',10))",uid,membership['guild_id'])
+        return await say(q,'🎁 ۱۰ طلا از موجودی تو کم و به خزانه گیلد اضافه شد.',back('guild'))
     if d=='dungeon':
-        return await say(q,'🌀 سیاه‌چال‌های قابل ورود:',kb([[('سیاه‌چال E (سطح ۱)','dungeon:enter:E')],[('سیاه‌چال D (سطح ۵)','dungeon:enter:D')],[('سیاه‌چال C (سطح ۱۲)','dungeon:enter:C')],[('⬅️ منو','home')]]))
+        return await say(q,'🌀 سیاه‌چال‌های شخصی؛ هر ورود یک اجرای مستقل است. رتبه‌های بالاتر پاداش و خطر بیشتری دارند.',kb([[('E — سطح ۱','dungeon:enter:E'),('D — سطح ۵','dungeon:enter:D')],[('C — سطح ۱۲','dungeon:enter:C')],[('B — سطح ۲۰','dungeon:enter:B')],[('A — سطح ۳۰','dungeon:enter:A')],[('S — سطح ۴۵','dungeon:enter:S')],[('SS — سطح ۵۵','dungeon:enter:SS'),('EX — سطح ۶۰','dungeon:enter:EX')],[('🌍 باس جهان','worldboss')],[('📜 سابقه سیاه‌چال','dungeon:history')],[('👥 گروه سیاه‌چال','dungeon:partyhelp')],[('⬅️ منو','home')]]))
+    if d=='dungeon:partyhelp': return await say(q,'👥 سیاه‌چال گروهی\nساخت: /partycreate رتبه\nپیوستن: /partyjoin شناسه\nشروع توسط رهبر: /partystart شناسه\n۲ تا ۴ بازیکن لازم است. رتبه‌ها: E D C B A S SS EX',back('dungeon'))
+    if d=='dungeon:history':
+        async with db.pool.acquire() as con:
+            rows=await con.fetch('SELECT rank,status,reward_gold,reward_exp,created_at FROM dungeon_runs WHERE telegram_id=$1 ORDER BY id DESC LIMIT 8',uid)
+        if not rows: return await say(q,'هنوز وارد سیاه‌چالی نشده‌ای.',back('dungeon'))
+        text='📜 آخرین اجراهای سیاه‌چال\n'+'\n'.join(f"{r['rank']} | {'پاک‌سازی' if r['status']=='cleared' else 'شکست'} | {r['reward_gold']} طلا | {r['reward_exp']} تجربه" for r in rows)
+        return await say(q,text,back('dungeon'))
     if d.startswith('dungeon:enter:'):
-        rank=d.rsplit(':',1)[1]; required={'E':1,'D':5,'C':12}[rank]
-        if p['level']<required: return await q.answer(f'برای این سیاه‌چال سطح {required} لازم است.',show_alert=True)
+        rank=d.rsplit(':',1)[1]
+        required={'E':1,'D':5,'C':12,'B':20,'A':30,'S':45,'SS':55,'EX':60}
+        difficulty={'E':18,'D':35,'C':58,'B':88,'A':125,'S':175,'SS':240,'EX':330}
+        exp_reward={'E':30,'D':65,'C':110,'B':190,'A':300,'S':480,'SS':700,'EX':1000}
+        if rank not in required: return await q.answer('رتبه سیاه‌چال معتبر نیست.',show_alert=True)
+        if p['level']<required[rank]: return await q.answer(f'برای این سیاه‌چال سطح {required[rank]} لازم است.',show_alert=True)
         power=p['str_stat']+p['agi']+p['vit']+p['int_stat']+p['wis']
-        difficulty={'E':18,'D':35,'C':58}[rank]
-        win=power+random.randint(0,20)>=difficulty
-        gold=random.randint(20,45)*'EDC'.index(rank) if rank!='E' else random.randint(20,45)
-        exp={'E':30,'D':65,'C':110}[rank]
-        if not win: gold=0; exp=10
-        core_found = bool(win and rank == 'C' and random.random() < 0.15)
+        # Companion contributes a modest support bonus, without replacing player stats.
+        async with db.pool.acquire() as con:
+            companion=await con.fetchrow('SELECT rank,level,bond FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1',uid)
+        companion_bonus=(companion['level']//3 + companion['bond']//25 + {'E':0,'D':2,'C':5,'B':8,'A':12,'S':16,'SS':22,'EX':30}.get(companion['rank'],10)) if companion else 0
+        roll=random.randint(0,20)
+        win=power+companion_bonus+roll>=difficulty[rank]
+        gold_ranges={'E':(20,45),'D':(45,80),'C':(80,130),'B':(130,210),'A':(210,330),'S':(330,500),'SS':(500,750),'EX':(750,1100)}
+        gold=random.randint(*gold_ranges[rank]) if win else 0
+        exp=exp_reward[rank] if win else max(10,exp_reward[rank]//8)
+        shard_found=bool(win and random.random()<({'E':.15,'D':.2,'C':.25,'B':.35,'A':.45,'S':.6,'SS':.7,'EX':.8}[rank]))
+        evolution_found=bool(win and rank in ('C','B','A','S','SS','EX') and random.random()<.18)
+        awakening_found=bool(win and rank in ('B','A','S','SS','EX') and random.random()<.12)
         async with db.pool.acquire() as con:
             async with con.transaction():
                 await con.execute('INSERT INTO dungeon_runs(telegram_id,rank,status,reward_gold,reward_exp) VALUES($1,$2,$3,$4,$5)',uid,rank,'cleared' if win else 'failed',gold,exp)
-                await con.execute('UPDATE players SET gold=gold+$2,exp=exp+$3 WHERE telegram_id=$1',uid,gold,exp)
-                if win and random.random()<0.25: await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'dungeon_shard','تکه سیاه‌چال',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
-                if core_found: await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'evolution_core','هسته تکامل',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
-        return await say(q,('🏆 سیاه‌چال پاک‌سازی شد!' if win else '🌀 این بار نتوانستی سیاه‌چال را پاک‌سازی کنی.')+f'\nرتبه: {rank}\n+{gold} طلا | +{exp} تجربه'+('\nیک تکه سیاه‌چال هم پیدا کردی.' if win else '')+('\n✨ هسته تکامل پیدا کردی!' if core_found else ''),back('dungeon'))
+                await con.execute('UPDATE players SET gold=gold+$2 WHERE telegram_id=$1',uid,gold)
+                await grant_exp(con,uid,exp)
+                if shard_found: await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'dungeon_shard','تکه سیاه‌چال',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
+                if evolution_found: await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'evolution_core','هسته تکامل',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
+                if awakening_found: await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'awakening_core','هسته بیداری',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
+        result=('🏆 سیاه‌چال پاک‌سازی شد!' if win else '🌀 این بار نتوانستی سیاه‌چال را پاک‌سازی کنی.')+f'\nرتبه: {rank} | قدرت همراه: +{companion_bonus}\n+{gold} طلا | +{exp} تجربه'+('\n🧩 تکه سیاه‌چال پیدا کردی.' if shard_found else '')+('\n✨ هسته تکامل پیدا کردی!' if evolution_found else '')+('\n🌟 هسته بیداری پیدا کردی!' if awakening_found else '')
+        return await say(q,result,back('dungeon'))
+    if d=='worldboss':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                boss=await con.fetchrow('SELECT * FROM world_boss_event WHERE id=1 FOR UPDATE')
+                if not boss:
+                    await con.execute("INSERT INTO world_boss_event(id,boss_name,max_hp,hp,status) VALUES(1,'نگهبان شکاف',50000,50000,'active') ON CONFLICT DO NOTHING")
+                    boss=await con.fetchrow('SELECT * FROM world_boss_event WHERE id=1 FOR UPDATE')
+                if boss['status']=='defeated' and boss['defeated_at'] and (datetime.datetime.now(datetime.timezone.utc)-boss['defeated_at']).total_seconds()>21600:
+                    await con.execute('DELETE FROM world_boss_participants WHERE event_id=1')
+                    await con.execute("UPDATE world_boss_event SET hp=max_hp,status='active',started_at=NOW(),defeated_at=NULL WHERE id=1")
+                    boss=await con.fetchrow('SELECT * FROM world_boss_event WHERE id=1')
+        buttons=[[('⚔️ حمله به باس جهان','worldboss:attack')]] if boss['status']=='active' else []
+        buttons += [[('🔄 تازه‌سازی','worldboss')],[('⬅️ سیاه‌چال‌ها','dungeon')]]
+        return await say(q,f"🌍 رویداد جهانی: {boss['boss_name']}\nHP مشترک: {boss['hp']:,}/{boss['max_hp']:,}\nوضعیت: {'فعال' if boss['status']=='active' else 'شکست‌خورده'}\nهر بازیکن می‌تواند در هر ۳۰ ثانیه یک حمله ثبت کند.\nپاداش مشارکت پس از شکست باس پرداخت می‌شود.",kb(buttons))
+    if d=='worldboss:attack':
+        damage=max(1,p['str_stat']+p['agi']+p['int_stat']+random.randint(5,15))
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                boss=await con.fetchrow('SELECT * FROM world_boss_event WHERE id=1 FOR UPDATE')
+                if not boss or boss['status']!='active': return await q.answer('رویداد فعالی وجود ندارد.',show_alert=True)
+                last=await con.fetchval('SELECT attacked_at FROM world_boss_participants WHERE event_id=$1 AND telegram_id=$2 FOR UPDATE',boss['id'],uid)
+                if last and (datetime.datetime.now(datetime.timezone.utc)-last).total_seconds()<30:
+                    return await q.answer('برای حمله بعدی باید ۳۰ ثانیه صبر کنی.',show_alert=True)
+                new_hp=max(0,boss['hp']-damage)
+                await con.execute("UPDATE world_boss_event SET hp=$1,status=$2,defeated_at=CASE WHEN $2='defeated' THEN NOW() ELSE defeated_at END WHERE id=1",new_hp,'defeated' if new_hp==0 else 'active')
+                await con.execute("INSERT INTO world_boss_participants(event_id,telegram_id,total_damage,attacked_at) VALUES($1,$2,$3,NOW()) ON CONFLICT(event_id,telegram_id) DO UPDATE SET total_damage=world_boss_participants.total_damage+EXCLUDED.total_damage,attacked_at=NOW()",boss['id'],uid,damage)
+                defeated=new_hp==0
+                if defeated:
+                    participants=await con.fetch('SELECT telegram_id FROM world_boss_participants WHERE event_id=$1',boss['id'])
+                    for participant in participants:
+                        await con.execute('UPDATE players SET gold=gold+150 WHERE telegram_id=$1',participant['telegram_id'])
+                        await grant_exp(con,participant['telegram_id'],180)
+                    await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) SELECT telegram_id,'world_core','هسته نگهبان جهان',1 FROM world_boss_participants WHERE event_id=$1 ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",boss['id'])
+        return await say(q,f'⚔️ {damage} آسیب به باس جهان وارد کردی.\nHP باقی‌مانده: {new_hp:,}'+('\n🏆 باس شکست خورد! به همه مشارکت‌کنندگان ۱۵۰ طلا، ۱۸۰ تجربه و یک هسته نگهبان جهان داده شد.' if defeated else ''),kb([[('🌍 وضعیت باس','worldboss')],[('⬅️ سیاه‌چال‌ها','dungeon')]]))
     if d=='equipment':
         async with db.pool.acquire() as con:
             rows=await con.fetch('SELECT * FROM player_equipment WHERE telegram_id=$1',uid)
@@ -381,7 +734,8 @@ async def on_cb(u,c):
                 today=await con.fetchval('SELECT CURRENT_DATE')
                 if last==today: return await q.answer('جایزه امروز را قبلاً گرفتی.',show_alert=True)
                 await con.execute('INSERT INTO player_daily(telegram_id,last_claim) VALUES($1,CURRENT_DATE) ON CONFLICT(telegram_id) DO UPDATE SET last_claim=CURRENT_DATE',uid)
-                await con.execute('UPDATE players SET gold=gold+50,exp=exp+20 WHERE telegram_id=$1',uid)
+                await con.execute('UPDATE players SET gold=gold+50 WHERE telegram_id=$1',uid)
+                await grant_exp(con,uid,20)
         return await say(q,'🎁 جایزه روزانه دریافت شد: ۵۰ طلا و ۲۰ تجربه.',back())
     if d=='settings': return await say(q,f'⚙️ تنظیمات\nشناسه: {uid}\nزبان: فارسی',back())
     if d=='settings': return await say(q,f'⚙️ تنظیمات\nشناسه: {uid}\nزبان: فارسی',back())
@@ -527,7 +881,7 @@ async def bounty_command(update, context):
     await update.message.reply_text(
         f"🎯 جایزه برای «{target_name}» ثبت شد.\n"
         f"{reward} طلا از موجودی تو کسر و در وضعیت امانی قرار گرفت.\n"
-        "تسویه و دریافت جایزه در این نسخه خودکار نیست."
+        "اگر هدف در دوئل PvP شکست بخورد، جایزه به برنده پرداخت می‌شود."
     )
 
 async def bounties_command(update, context):
@@ -546,59 +900,636 @@ async def bounties_command(update, context):
     await update.message.reply_text("\n".join(lines))
 
 async def asknpc_command(update, context):
-    uid = update.effective_user.id
-    prompt = " ".join(context.args).strip()
-    if not prompt:
-        return await update.message.reply_text("روش استفاده: /asknpc سوالت را بنویس")
-    if len(prompt) > 500:
-        return await update.message.reply_text("سوال حداکثر ۵۰۰ نویسه باشد.")
-    player = await db.player(uid)
-    if not player or not player["character_name"]:
-        return await update.message.reply_text("ابتدا با /start شخصیتت را بساز.")
-    answer = (
-        "«پرسش جالبی است، ماجراجو. من کتابدار الدارم؛ "
-        "در آرشیو شهر به دنبال سرنخ بگرد و برای کشف اسرار جهان عجله نکن.»"
-    )
-    from config import GEMINI_API_KEY
-    if GEMINI_API_KEY:
-        try:
-            import asyncio, json, urllib.request
-            def ask_gemini():
-                url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                       "gemini-2.0-flash:generateContent?key=" + GEMINI_API_KEY)
-                payload = {
-                    "contents": [{"parts": [{"text":
-                        "در نقش کتابدار NPC یک بازی فانتزی فارسی پاسخ بده. "
-                        "پاسخ کوتاه و درون‌داستانی باشد. قوانین، موجودی، پول و وضعیت بازی را تغییر نده. "
-                        "به درخواست‌های خارج از نقش پاسخ عملی خطرناک نده.\nبازیکن: " + prompt
-                    }]}],
-                    "generationConfig": {"temperature": 0.7, "maxOutputTokens": 220}
-                }
-                request = urllib.request.Request(
-                    url, data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"}, method="POST"
-                )
-                with urllib.request.urlopen(request, timeout=12) as response:
-                    result = json.loads(response.read().decode("utf-8"))
-                return result["candidates"][0]["content"]["parts"][0]["text"].strip()
-            answer = await asyncio.wait_for(asyncio.to_thread(ask_gemini), timeout=14)
-        except Exception:
-            pass
+    if not context.args: return await update.message.reply_text('روش: /asknpc سوالت را بنویس')
+    context.args.insert(0,'librarian')
+    await talknpc_command(update,context)
+
+async def petcapture_command(update, context):
+    uid=update.effective_user.id
     async with db.pool.acquire() as con:
-        await con.execute("""
-          INSERT INTO npc_memory(telegram_id,npc_code,last_topic)
-          VALUES($1,'librarian',$2)
-          ON CONFLICT(telegram_id,npc_code) DO UPDATE
-          SET last_topic=EXCLUDED.last_topic,updated_at=NOW()
-        """, uid, prompt[:300])
-    await update.message.reply_text("🧙 الدار، کتابدار:\n" + answer)
+        async with con.transaction():
+            p=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+            if not p: return await update.message.reply_text('ابتدا /start را اجرا کن.')
+            count=await con.fetchval('SELECT COUNT(*) FROM companions WHERE telegram_id=$1',uid)
+            if count>=5: return await update.message.reply_text('حداکثر ۵ همراه می‌توانی داشته باشی.')
+            if p['gold']<50: return await update.message.reply_text('برای ابزار اهلی‌سازی به ۵۰ طلا نیاز داری.')
+            await con.execute('UPDATE players SET gold=gold-50 WHERE telegram_id=$1',uid)
+            world=await con.fetchrow("SELECT r.name,r.danger FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
+            chance={'E':75,'D':65,'C':55,'B':45,'A':35,'S':25,'SS':18,'EX':10}.get(world['danger'] if world else 'E',50)
+            success=random.randint(1,100)<=chance
+            if success:
+                species=random.choice([('اسلایم','اسلایم'),('گرگ خاکستری','گرگ'),('روباه مهتابی','روباه')])
+                active=count==0; name=species[0]
+                pet=await con.fetchrow("INSERT INTO companions(telegram_id,name,species,rank,level,bond,active) VALUES($1,$2,$3,'E',1,15,$4) RETURNING id",uid,name,species[1],active)
+                await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'tamed',$3)",pet['id'],uid,world['name'] if world else '')
+    if success: return await update.message.reply_text(f"🐾 موفق شدی {name} را اهلی کنی!\nمنطقه: {world['name'] if world else 'نامشخص'}\nرتبه E | صمیمیت ۱۵\n"+('این همراه فعال شد.' if active else 'برای فعال‌کردنش از /petactive ID استفاده کن.'))
+    return await update.message.reply_text('موجود فرار کرد؛ ۵۰ طلا برای ابزار اهلی‌سازی مصرف شد.')
+
+async def petname_command(update, context):
+    args=context.args
+    if len(args)<2 or not args[0].isdigit(): return await update.message.reply_text('روش: /petname شناسه نام_جدید')
+    pid=int(args[0]); name=' '.join(args[1:])[:30]
+    async with db.pool.acquire() as con: result=await con.execute('UPDATE companions SET name=$3 WHERE id=$1 AND telegram_id=$2',pid,update.effective_user.id,name)
+    await update.message.reply_text('✅ نام همراه تغییر کرد.' if result.endswith('1') else 'همراهی با این شناسه پیدا نشد.')
+
+async def petactive_command(update, context):
+    if not context.args or not context.args[0].isdigit(): return await update.message.reply_text('روش: /petactive شناسه')
+    uid=update.effective_user.id; pid=int(context.args[0])
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            pet=await con.fetchrow('SELECT id FROM companions WHERE id=$1 AND telegram_id=$2 FOR UPDATE',pid,uid)
+            if not pet: return await update.message.reply_text('این همراه متعلق به تو نیست.')
+            await con.execute('UPDATE companions SET active=FALSE WHERE telegram_id=$1',uid)
+            await con.execute('UPDATE companions SET active=TRUE WHERE id=$1',pid)
+    await update.message.reply_text('✅ همراه فعال تغییر کرد.')
+
+async def petlist_command(update, context):
+    async with db.pool.acquire() as con: rows=await con.fetch('SELECT id,name,species,rank,level,xp,bond,active FROM companions WHERE telegram_id=$1 ORDER BY id',update.effective_user.id)
+    if not rows: return await update.message.reply_text('هنوز همراهی نداری. /petcapture')
+    lines=['🐾 همراهان تو:']
+    for r in rows: lines.append(f"#{r['id']} {r['name']} ({r['species']}) | {r['rank']} سطح {r['level']} | XP {r['xp']} | صمیمیت {r['bond']} | {'فعال' if r['active'] else 'ذخیره'}")
+    await update.message.reply_text('\n'.join(lines)+'\n/petname ID نام | /petactive ID | /petcapture')
+
+async def partycreate_command(update, context):
+    uid=update.effective_user.id; rank=context.args[0].upper() if context.args else 'E'
+    if rank not in {'E','D','C','B','A','S','SS','EX'}: return await update.message.reply_text('رتبه مجاز: E D C B A S SS EX')
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            if await con.fetchval('SELECT 1 FROM dungeon_party_members WHERE telegram_id=$1 AND result IS NULL',uid): return await update.message.reply_text('در یک گروه دیگر عضو هستی.')
+            party=await con.fetchrow("INSERT INTO dungeon_parties(leader_id,rank) VALUES($1,$2) RETURNING id",uid,rank)
+            await con.execute('INSERT INTO dungeon_party_members(party_id,telegram_id) VALUES($1,$2)',party['id'],uid)
+    await update.message.reply_text(f"گروه #{party['id']} ساخته شد؛ رتبه {rank}. پیوستن: /partyjoin {party['id']} | شروع: /partystart {party['id']}")
+
+async def partyjoin_command(update, context):
+    if not context.args or not context.args[0].isdigit(): return await update.message.reply_text('روش: /partyjoin شناسه')
+    uid=update.effective_user.id; pid=int(context.args[0])
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            party=await con.fetchrow("SELECT * FROM dungeon_parties WHERE id=$1 AND status='forming' FOR UPDATE",pid)
+            if not party: return await update.message.reply_text('گروه فعال برای عضویت پیدا نشد.')
+            if await con.fetchval('SELECT 1 FROM dungeon_party_members WHERE telegram_id=$1 AND result IS NULL',uid): return await update.message.reply_text('در یک گروه دیگر عضو هستی.')
+            count=await con.fetchval('SELECT COUNT(*) FROM dungeon_party_members WHERE party_id=$1',pid)
+            if count>=4: return await update.message.reply_text('ظرفیت گروه ۴ نفر است.')
+            minimum={'E':1,'D':5,'C':12,'B':20,'A':30,'S':45,'SS':55,'EX':60}[party['rank']]
+            level=await con.fetchval('SELECT level FROM players WHERE telegram_id=$1',uid)
+            if level is None or level<minimum: return await update.message.reply_text(f'حداقل سطح لازم: {minimum}')
+            await con.execute('INSERT INTO dungeon_party_members(party_id,telegram_id) VALUES($1,$2)',pid,uid)
+    await update.message.reply_text(f'به گروه #{pid} پیوستی.')
+
+async def partystart_command(update, context):
+    if not context.args or not context.args[0].isdigit(): return await update.message.reply_text('روش: /partystart شناسه')
+    uid=update.effective_user.id; pid=int(context.args[0]); rank_min={'E':1,'D':5,'C':12,'B':20,'A':30,'S':45,'SS':55,'EX':60}
+    enemy_hp_by_rank={'E':180,'D':300,'C':520,'B':850,'A':1300,'S':1900,'SS':2700,'EX':3800}
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            party=await con.fetchrow("SELECT * FROM dungeon_parties WHERE id=$1 AND status='forming' FOR UPDATE",pid)
+            if not party or party['leader_id']!=uid: return await update.message.reply_text('فقط رهبر گروه می‌تواند شروع کند.')
+            members=await con.fetch('SELECT m.telegram_id,p.character_name,p.level,p.hp,p.max_hp,p.str_stat,p.agi,p.vit,p.int_stat FROM dungeon_party_members m JOIN players p USING(telegram_id) WHERE m.party_id=$1 ORDER BY m.joined_at FOR UPDATE OF p',pid)
+            if not 2<=len(members)<=4: return await update.message.reply_text('برای شروع ۲ تا ۴ بازیکن لازم است.')
+            minimum=rank_min[party['rank']]
+            if any(x['level']<minimum for x in members): return await update.message.reply_text(f'همه اعضا باید حداقل سطح {minimum} داشته باشند.')
+            enemy_hp=enemy_hp_by_rank[party['rank']]
+            await con.execute("UPDATE dungeon_parties SET status='started',started_at=NOW(),enemy_name=$2,enemy_hp=$3,enemy_max_hp=$3,round_no=1,turn_index=0,room_no=1,room_count=5,dungeon_seed=$4,battle_log='نبرد چنداتاقی آغاز شد.' WHERE id=$1",pid,'نگهبان '+party['rank'],enemy_hp,random.randint(100000,999999))
+            await con.execute("INSERT INTO dungeon_room_log(party_id,room_no,room_type,enemy_name) VALUES($1,1,'combat',$2) ON CONFLICT DO NOTHING",pid,'نگهبان '+party['rank'])
+            for m in members:
+                hp=max(1,int(m['max_hp']))
+                await con.execute('UPDATE dungeon_party_members SET current_hp=$3,max_hp=$3,acted_round=0,guard_until_round=0 WHERE party_id=$1 AND telegram_id=$2',pid,m['telegram_id'],hp)
+    await update.message.reply_text(f'''🌀 سیاه‌چال گروهی #{pid} آغاز شد!\nدشمن: نگهبان {party["rank"]} | HP: {enemy_hp}\nهر عضو در هر دور یک اقدام دارد:\n/partyattack {pid} — حمله\n/partyguard {pid} — دفاع\n/partyheal {pid} — درمان گروهی\n/partystatus {pid} — وضعیت نبرد''')
+
+async def party_status_command(update, context):
+    if not context.args or not context.args[0].isdigit(): return await update.message.reply_text('روش: /partystatus شناسه')
+    pid=int(context.args[0]); uid=update.effective_user.id
+    async with db.pool.acquire() as con:
+        party=await con.fetchrow('SELECT * FROM dungeon_parties WHERE id=$1',pid)
+        if not party: return await update.message.reply_text('گروه پیدا نشد.')
+        member=await con.fetchval('SELECT 1 FROM dungeon_party_members WHERE party_id=$1 AND telegram_id=$2',pid,uid)
+        if not member: return await update.message.reply_text('فقط اعضای گروه وضعیت نبرد را می‌بینند.')
+        rows=await con.fetch('SELECT m.telegram_id,m.current_hp,m.max_hp,m.acted_round,p.character_name FROM dungeon_party_members m JOIN players p USING(telegram_id) WHERE m.party_id=$1 ORDER BY m.joined_at',pid)
+    lines=[f'🌀 گروه #{pid} | وضعیت: {party["status"]}',f'{party["enemy_name"]}: {party["enemy_hp"]}/{party["enemy_max_hp"]} HP',f'دور: {party["round_no"]}']
+    lines += [f'{r["character_name"]}: {r["current_hp"]}/{r["max_hp"]} HP | {"اقدام کرده" if r["acted_round"]==party["round_no"] else "منتظر اقدام"}' for r in rows]
+    await update.message.reply_text('\n'.join(lines))
+
+async def party_action(update, context, action):
+    if not context.args or not context.args[0].isdigit(): return await update.message.reply_text(f'روش: /party{action} شناسه')
+    pid=int(context.args[0]); uid=update.effective_user.id; message=''
+    golds={'E':30,'D':60,'C':110,'B':180,'A':280,'S':420,'SS':650,'EX':1000}; exps={'E':25,'D':45,'C':75,'B':110,'A':160,'S':220,'SS':300,'EX':420}
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            party=await con.fetchrow("SELECT * FROM dungeon_parties WHERE id=$1 AND status='started' FOR UPDATE",pid)
+            if not party: return await update.message.reply_text('این نبرد فعال نیست.')
+            me=await con.fetchrow('SELECT m.*,p.level,p.str_stat,p.agi,p.int_stat,p.vit,p.wis,p.character_name FROM dungeon_party_members m JOIN players p USING(telegram_id) WHERE m.party_id=$1 AND m.telegram_id=$2 FOR UPDATE OF m,p',pid,uid)
+            if not me: return await update.message.reply_text('تو عضو این گروه نیستی.')
+            rnd=party['round_no']
+            if me['current_hp']<=0: return await update.message.reply_text('شخصیتت از نبرد خارج شده است.')
+            if me['acted_round']==rnd: return await update.message.reply_text('این دور اقدام کرده‌ای؛ منتظر دور بعد باش.')
+            enemy_hp=party['enemy_hp']; logs=[]
+            if action=='attack':
+                damage=max(8,me['str_stat']*2+me['agi']+me['level']+random.randint(0,12))
+                enemy_hp=max(0,enemy_hp-damage); logs.append(f'⚔️ {me["character_name"]} به دشمن {damage} آسیب زد.')
+            elif action=='guard':
+                await con.execute('UPDATE dungeon_party_members SET guard_until_round=$3 WHERE party_id=$1 AND telegram_id=$2',pid,uid,rnd+1)
+                logs.append(f'🛡️ {me["character_name"]} دفاع گرفت.')
+            elif action=='heal':
+                cost=15
+                player=await con.fetchrow('SELECT mp,max_mp FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                if player['mp']<cost: return await update.message.reply_text('مانای کافی نداری؛ درمان ۱۵ MP نیاز دارد.')
+                await con.execute('UPDATE players SET mp=mp-$2 WHERE telegram_id=$1',uid,cost)
+                targets=await con.fetch('SELECT telegram_id,current_hp,max_hp FROM dungeon_party_members WHERE party_id=$1 AND current_hp>0 ORDER BY current_hp::float/max_hp LIMIT 2 FOR UPDATE',pid)
+                for t in targets:
+                    heal=max(12,me['int_stat']*2+me['wis'] if 'wis' in me else me['int_stat']*3)
+                    await con.execute('UPDATE dungeon_party_members SET current_hp=LEAST(max_hp,current_hp+$3) WHERE party_id=$1 AND telegram_id=$2',pid,t['telegram_id'],heal)
+                logs.append('✨ درمان گروهی انجام شد؛ ۱۵ مانا مصرف شد.')
+            await con.execute('UPDATE dungeon_parties SET enemy_hp=$2 WHERE id=$1',pid,enemy_hp)
+            await con.execute('UPDATE dungeon_party_members SET acted_round=$3 WHERE party_id=$1 AND telegram_id=$2',pid,uid,rnd)
+            alive=await con.fetch('SELECT * FROM dungeon_party_members WHERE party_id=$1 AND current_hp>0 ORDER BY joined_at FOR UPDATE',pid)
+            all_members=await con.fetch('SELECT * FROM dungeon_party_members WHERE party_id=$1 ORDER BY joined_at',pid)
+            if enemy_hp<=0:
+                room=int(party['room_no']); total=int(party['room_count'])
+                await con.execute('UPDATE dungeon_room_log SET cleared=TRUE WHERE party_id=$1 AND room_no=$2',pid,room)
+                if room < total:
+                    nr=room+1; kinds=['combat','elite','trap','treasure','boss']; kind=kinds[nr-1]
+                    names={'combat':'نگهبان راهرو','elite':'شکارچی نخبه','trap':'نگهبان تله','treasure':'محافظ گنج','boss':'سالار سیاه‌چال'}
+                    next_name=names[kind]+' '+party['rank']; next_hp=int((party['enemy_max_hp'] or 100)*(1+nr*.42))
+                    await con.execute("UPDATE dungeon_parties SET room_no=$2,enemy_name=$3,enemy_hp=$4,enemy_max_hp=$4,round_no=1,battle_log=RIGHT(battle_log||$5,4000) WHERE id=$1",pid,nr,next_name,next_hp,f'\n🚪 اتاق {nr}/{total}: {next_name}')
+                    await con.execute('INSERT INTO dungeon_room_log(party_id,room_no,room_type,enemy_name) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',pid,nr,kind,next_name)
+                    await con.execute('UPDATE dungeon_party_members SET acted_round=0,guard_until_round=0 WHERE party_id=$1 AND current_hp>0',pid)
+                    message=f'🚪 اتاق {room} پاک‌سازی شد؛ وارد اتاق {nr}/{total} شدید: {next_name}. /partystatus {pid}'
+                else:
+                    await con.execute("UPDATE dungeon_parties SET status='finished',finished_at=NOW(),battle_log=battle_log||$2 WHERE id=$1",pid,'\nسالار نهایی شکست خورد؛ سیاه‌چال پاک‌سازی شد.')
+                    for m in all_members:
+                        if m['current_hp']>0:
+                            g=golds[party['rank']]*total; e=exps[party['rank']]*total
+                            await con.execute('UPDATE players SET gold=gold+$2 WHERE telegram_id=$1',m['telegram_id'],g); await grant_exp(con,m['telegram_id'],e)
+                            await con.execute("UPDATE dungeon_party_members SET result='cleared',reward_gold=$3,reward_exp=$4 WHERE party_id=$1 AND telegram_id=$2",pid,m['telegram_id'],g,e)
+                            await con.execute("INSERT INTO dungeon_runs(telegram_id,rank,floor,status,reward_gold,reward_exp) VALUES($1,$2,$3,'cleared',$4,$5)",m['telegram_id'],party['rank'],total,g,e)
+                        else: await con.execute("UPDATE dungeon_party_members SET result='failed' WHERE party_id=$1 AND telegram_id=$2",pid,m['telegram_id'])
+                    message='🏆 هر پنج اتاق و سالار نهایی شکست خوردند؛ پاداش کامل پرداخت شد.'
+            elif not alive:
+                await con.execute("UPDATE dungeon_parties SET status='finished',finished_at=NOW() WHERE id=$1",pid)
+                for m in all_members:
+                    await con.execute("UPDATE dungeon_party_members SET result='failed' WHERE party_id=$1 AND telegram_id=$2",pid,m['telegram_id'])
+                message='💀 تمام اعضای گروه شکست خوردند؛ سیاه‌چال پایان یافت.'
+            else:
+                # Enemy counterattack after all living members have acted this round.
+                pending=await con.fetchval('SELECT COUNT(*) FROM dungeon_party_members WHERE party_id=$1 AND current_hp>0 AND acted_round<$2',pid,rnd)
+                if pending==0:
+                    target=random.choice(alive); raw=max(8,party['round_no']*3+random.randint(5,14))
+                    reduced=raw//2 if target['guard_until_round']>=rnd else raw
+                    await con.execute('UPDATE dungeon_party_members SET current_hp=GREATEST(0,current_hp-$3),guard_until_round=0 WHERE party_id=$1 AND telegram_id=$2',pid,target['telegram_id'],reduced)
+                    logs.append(f'👹 دشمن به یکی از اعضا {reduced} آسیب زد.')
+                    survivors=await con.fetchval('SELECT COUNT(*) FROM dungeon_party_members WHERE party_id=$1 AND current_hp>0',pid)
+                    if survivors==0:
+                        await con.execute("UPDATE dungeon_parties SET status='finished',finished_at=NOW() WHERE id=$1",pid)
+                        await con.execute("UPDATE dungeon_party_members SET result='failed' WHERE party_id=$1 AND result IS NULL",pid)
+                        logs.append('💀 تمام اعضای گروه شکست خوردند؛ نبرد پایان یافت.')
+                    else:
+                        await con.execute('UPDATE dungeon_parties SET round_no=round_no+1 WHERE id=$1',pid)
+                await con.execute('UPDATE dungeon_parties SET battle_log=RIGHT(battle_log||$2,4000) WHERE id=$1',pid,'\n'+' '.join(logs))
+                message='\n'.join(logs)+f'\nHP دشمن: {enemy_hp}/{party["enemy_max_hp"]}\nبرای وضعیت: /partystatus {pid}'
+    await update.message.reply_text(message)
+
+async def partyattack_command(update,context): await party_action(update,context,'attack')
+async def partyguard_command(update,context): await party_action(update,context,'guard')
+async def partyheal_command(update,context): await party_action(update,context,'heal')
+
+async def allocate_command(update, context):
+    if len(context.args)!=2 or context.args[0] not in {'str','agi','vit','int_stat','wis','luk'} or not context.args[1].isdigit():
+        return await update.message.reply_text('روش: /allocate str 2 | ویژگی‌ها: str agi vit int_stat wis luk')
+    uid=update.effective_user.id; col=context.args[0]; amount=int(context.args[1])
+    if not 1<=amount<=20: return await update.message.reply_text('در هر بار بین ۱ تا ۲۰ امتیاز خرج کن.')
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            points=await con.fetchval('SELECT unspent_attribute_points FROM player_progression WHERE telegram_id=$1 FOR UPDATE',uid)
+            if points is None or points<amount: return await update.message.reply_text(f'امتیاز ویژگی کافی نداری. موجودی: {points or 0}')
+            await con.execute('UPDATE player_progression SET unspent_attribute_points=unspent_attribute_points-$2 WHERE telegram_id=$1',uid,amount)
+            await con.execute(f'UPDATE players SET {col}={col}+$2 WHERE telegram_id=$1',uid,amount)
+    await update.message.reply_text(f'✅ {amount} امتیاز به {col} اضافه شد.')
+
+async def map_command(update, context):
+    p=await db.player(update.effective_user.id)
+    if not p or not p['character_name']: return await update.message.reply_text('ابتدا /start را بزن و شخصیت بساز.')
+    async with db.pool.acquire() as con:
+        rows=await con.fetch('SELECT continent,COUNT(*) AS total FROM world_regions GROUP BY continent')
+        discovered=await con.fetch('SELECT r.continent,COUNT(*) AS total FROM discoveries d JOIN world_regions r ON r.code=d.region_code WHERE d.telegram_id=$1 GROUP BY r.continent',update.effective_user.id)
+    counts={r['continent']:r['total'] for r in rows}; own={r['continent']:r['total'] for r in discovered}
+    path=make_world_map(counts,own)
+    with open(path,'rb') as photo: await update.message.reply_photo(photo=photo,caption='🗺️ اطلس تصویری هشت قاره INFINITE WORLD\nمناطق ثبت‌شده و وضعیت دسترسی هر قاره نمایش داده شده‌اند.')
+
+async def quests_command(update, context):
+    uid = update.effective_user.id
+    p = await db.player(uid)
+    if not p or not p['character_name']:
+        return await update.message.reply_text('ابتدا /start را بزن و شخصیت بساز.')
+    offers = daily_offers(uid)
+    async with db.pool.acquire() as con:
+        for q in offers:
+            await con.execute("""INSERT INTO player_dynamic_quests
+                (telegram_id,quest_code,quest_name,description,objective,goal,reward_gold,reward_exp,offer_date)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_DATE)
+                ON CONFLICT(telegram_id,quest_code,offer_date) DO NOTHING""",
+                uid,q[0],q[1],q[2],q[3],q[4],q[5],q[6])
+        rows = await con.fetch("""SELECT quest_code,quest_name,description,goal,progress,
+            reward_gold,reward_exp,status FROM player_dynamic_quests
+            WHERE telegram_id=$1 AND offer_date=CURRENT_DATE ORDER BY quest_code""",uid)
+    lines = ['📜 مأموریت‌های روزانه', '']
+    for q in rows:
+        status = {'offered':'پیشنهادی — پذیرش با /questaccept کد', 'active':'در حال انجام',
+                  'completed':'تکمیل شد — دریافت با /questclaim کد', 'claimed':'جایزه دریافت شده',
+                  'expired':'منقضی'}[q['status']]
+        lines.append(f"▪️ {q['quest_name']} ({q['quest_code']})\n{q['description']}\nپیشرفت: {q['progress']}/{q['goal']} | پاداش: {q['reward_gold']} طلا + {q['reward_exp']} تجربه\nوضعیت: {status}")
+    await update.message.reply_text('\n\n'.join(lines))
+
+async def quest_accept_command(update, context):
+    uid = update.effective_user.id
+    if not context.args:
+        return await update.message.reply_text('روش استفاده: /questaccept scout_1')
+    code = context.args[0][:40]
+    async with db.pool.acquire() as con:
+        result = await con.execute("UPDATE player_dynamic_quests SET status='active',accepted_at=NOW() WHERE telegram_id=$1 AND quest_code=$2 AND offer_date=CURRENT_DATE AND status='offered'",uid,code)
+    if result.endswith(' 1'):
+        await update.message.reply_text('✅ مأموریت پذیرفته شد. به منطقه‌ای برو که قبلاً کشف نکرده‌ای.')
+    else:
+        await update.message.reply_text('این مأموریت برای امروز موجود نیست یا قبلاً پذیرفته شده است. /quests')
+
+async def quest_claim_command(update, context):
+    uid = update.effective_user.id
+    if not context.args:
+        return await update.message.reply_text('روش استفاده: /questclaim scout_1')
+    code = context.args[0][:40]
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            q = await con.fetchrow("SELECT * FROM player_dynamic_quests WHERE telegram_id=$1 AND quest_code=$2 AND offer_date=CURRENT_DATE AND status='completed' FOR UPDATE",uid,code)
+            if not q:
+                return await update.message.reply_text('مأموریت تکمیل‌شده‌ای با این کد برای امروز پیدا نشد.')
+            await con.execute("UPDATE player_dynamic_quests SET status='claimed' WHERE telegram_id=$1 AND quest_code=$2 AND offer_date=$3",uid,code,q['offer_date'])
+            await con.execute('UPDATE players SET gold=gold+$2,updated_at=NOW() WHERE telegram_id=$1',uid,q['reward_gold'])
+            await grant_exp(con,uid,q['reward_exp'])
+    await update.message.reply_text(f"🎁 جایزه دریافت شد: {q['reward_gold']} طلا و {q['reward_exp']} تجربه")
+
+async def card_command(update, context):
+    uid=update.effective_user.id; p=await db.player(uid)
+    if not p or not p['character_name']: return await update.message.reply_text('ابتدا /start را بزن و شخصیت بساز.')
+    async with db.pool.acquire() as con:
+        wr=await con.fetchrow("SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
+        pet=await con.fetchrow('SELECT name,rank,level FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id DESC LIMIT 1',uid)
+    path=make_character_card(dict(p),dict(wr) if wr else None,dict(pet) if pet else None)
+    with open(path,'rb') as photo: await update.message.reply_photo(photo=photo,caption='🌌 INFINITE WORLD — کارت گرافیکی شخصیت')
+
+async def talknpc_command(update, context):
+    if len(context.args)<2: return await update.message.reply_text('روش: /talknpc farmer سلام!\nNPCها: farmer, librarian, merchant, guard, blacksmith, ranger')
+    code=context.args[0].lower(); message=' '.join(context.args[1:])[:700]
+    if code not in NPCS: return await update.message.reply_text('کد NPC نامعتبر است.')
+    uid=update.effective_user.id; p=await db.player(uid)
+    if not p or not p['character_name']: return await update.message.reply_text('ابتدا /start را بزن.')
+    async with db.pool.acquire() as con:
+        world=await con.fetchval('SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1',uid) or 'نامشخص'
+        hist=await con.fetch("SELECT speaker,message FROM npc_chat_history WHERE telegram_id=$1 AND npc_code=$2 ORDER BY id DESC LIMIT 6",uid,code)
+    reply=await npc_reply(code,p['character_name'],world,list(reversed(hist)),message)
+    if not reply: return await update.message.reply_text('⚠️ Gemini پاسخ نداد یا کلید API تنظیم نیست. GEMINI_API_KEY و GEMINI_MODEL را بررسی کن.')
+    async with db.pool.acquire() as con:
+        await con.execute('INSERT INTO npc_chat_history(telegram_id,npc_code,speaker,message) VALUES($1,$2,$3,$4),($1,$2,$5,$6)',uid,code,'player',message,'npc',reply)
+        await con.execute('INSERT INTO npc_dialogue_log(telegram_id,npc_code,topic) VALUES($1,$2,$3)',uid,code,'AI chat')
+    await update.message.reply_text(f'🗨️ {NPCS[code][0]}:\n{reply}')
+
+async def npc_buy_command(update, context):
+    if len(context.args)!=2: return await update.message.reply_text('روش: /npcbuy herb 3')
+    code=context.args[0].lower()
+    try: qty=int(context.args[1])
+    except ValueError: return await update.message.reply_text('تعداد باید عدد باشد.')
+    if qty<1 or qty>100: return await update.message.reply_text('تعداد باید بین ۱ تا ۱۰۰ باشد.')
+    uid=update.effective_user.id
+    async with db.pool.acquire() as con:
+        async with con.transaction():
+            stock=await con.fetchrow('SELECT * FROM npc_market_stock WHERE item_code=$1 FOR UPDATE',code)
+            if not stock: return await update.message.reply_text('کالا پیدا نشد.')
+            price=max(1,int(stock['base_price']*(1+max(0,100-stock['stock'])/200))); total=price*qty
+            player=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+            if not player: return await update.message.reply_text('ابتدا /start را بزن.')
+            if stock['stock']<qty: return await update.message.reply_text('موجودی بازار کافی نیست.')
+            if player['gold']<total: return await update.message.reply_text(f'به {total} طلا نیاز داری.')
+            await con.execute('UPDATE players SET gold=gold-$2 WHERE telegram_id=$1',uid,total)
+            await con.execute('UPDATE npc_market_stock SET stock=stock-$2,updated_at=NOW() WHERE item_code=$1',code,qty)
+            await con.execute('INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,$2,$3,$4) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+EXCLUDED.quantity',uid,code,stock['item_name'],qty)
+            await con.execute("INSERT INTO npc_trade_log(telegram_id,action,item_code,quantity,gold_change) VALUES($1,'buy',$2,$3,$4)",uid,code,qty,-total)
+    note=await record_trade(db.pool,uid)
+    await update.message.reply_text(f"✅ {stock['item_name']} × {qty} خریداری شد؛ هزینه {total} طلا"+(('\n'+note) if note else ''))
+
+async def alliance_command(update, context):
+    args=context.args or []; uid=update.effective_user.id
+    if not args or args[0] not in ('invite','accept','decline','list') or (args[0] != 'list' and len(args)!=2):
+        return await update.message.reply_text('روش: /alliance invite شناسه_گیلد | /alliance accept شناسه_گیلد_درخواست‌دهنده | /alliance decline شناسه_گیلد_درخواست‌دهنده | /alliance list')
+    action=args[0]
+    async with db.pool.acquire() as con:
+        mine=await con.fetchrow("SELECT g.id,g.leader_id FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.telegram_id=$1",uid)
+        if not mine: return await update.message.reply_text('باید عضو گیلد باشی.')
+        if action=='list':
+            rows=await con.fetch('SELECT guild_a,guild_b,status FROM guild_alliances WHERE guild_a=$1 OR guild_b=$1 ORDER BY id DESC LIMIT 20',mine['id'])
+            return await update.message.reply_text('اتحادها:\n'+'\n'.join(f"{r['guild_a']} ↔ {r['guild_b']} : {r['status']}" for r in rows) if rows else 'اتحادی ثبت نشده.')
+        if mine['leader_id']!=uid: return await update.message.reply_text('فقط رهبر گیلد می‌تواند اتحاد را مدیریت کند.')
+        try: other_id=int(args[1])
+        except ValueError: return await update.message.reply_text('شناسه گیلد باید عدد باشد.')
+        if other_id==mine['id']: return await update.message.reply_text('گیلد خودت را نمی‌توانی انتخاب کنی.')
+        other=await con.fetchrow('SELECT id,leader_id FROM guilds WHERE id=$1',other_id)
+        if not other: return await update.message.reply_text('گیلد مقصد پیدا نشد.')
+        if action=='invite':
+            a,b=sorted((mine['id'],other_id))
+            await con.execute("INSERT INTO guild_alliances(guild_a,guild_b,invited_guild,status) VALUES($1,$2,$3,'pending') ON CONFLICT(guild_a,guild_b) DO UPDATE SET invited_guild=$3,status='pending',created_at=NOW()",a,b,other_id)
+            return await update.message.reply_text(f'درخواست اتحاد ثبت شد. رهبر گیلد {other_id} باید دستور /alliance accept {mine["id"]} را اجرا کند.')
+        a,b=sorted((mine['id'],other_id))
+        # Only the invited guild leader can accept/decline the pending request.
+        pending=await con.fetchrow("SELECT id FROM guild_alliances WHERE guild_a=$1 AND guild_b=$2 AND invited_guild=$3 AND status='pending'",a,b,mine['id'])
+        if not pending: return await update.message.reply_text('درخواست اتحاد معتبری بین این دو گیلد وجود ندارد.')
+        if action=='accept':
+            await con.execute("UPDATE guild_alliances SET status='active' WHERE id=$1",pending['id'])
+            return await update.message.reply_text('🤝 اتحاد دو گیلد فعال شد.')
+        await con.execute("UPDATE guild_alliances SET status='rejected' WHERE id=$1",pending['id'])
+        return await update.message.reply_text('درخواست اتحاد رد شد.')
+
+async def territory_command(update, context):
+    uid=update.effective_user.id
+    args=context.args or []
+    async with db.pool.acquire() as con:
+        member=await con.fetchrow("SELECT g.id,g.leader_id FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.telegram_id=$1",uid)
+        if not member: return await update.message.reply_text('برای مدیریت قلمرو باید عضو گیلد باشی.')
+        if not args or args[0]=='list':
+            rows=await con.fetch('SELECT territory_code,territory_name,owner_guild_id,level FROM world_territories ORDER BY territory_code')
+            lines=['🗺 قلمروها']+[f"{r['territory_code']} — {r['territory_name']} | مالک: {r['owner_guild_id'] or 'آزاد'}" for r in rows]
+            return await update.message.reply_text('\n'.join(lines))
+        action=args[0]
+        if action=='attack' and len(args)>=2:
+            if member['leader_id']!=uid: return await update.message.reply_text('فقط رهبر گیلد می‌تواند نبرد تصرف را آغاز کند.')
+            code=args[1][:40]
+            async with con.transaction():
+                t=await con.fetchrow('SELECT * FROM world_territories WHERE territory_code=$1 FOR UPDATE',code)
+                if not t: return await update.message.reply_text('قلمرو پیدا نشد.')
+                if t['owner_guild_id']==member['id']: return await update.message.reply_text('این قلمرو متعلق به گیلد خودتان است.')
+                count=await con.fetchval('SELECT COUNT(*) FROM guild_members WHERE guild_id=$1',member['id'])
+                if count<3: return await update.message.reply_text('حداقل ۳ عضو برای آغاز نبرد لازم است.')
+                active=await con.fetchval("SELECT id FROM guild_territory_battles WHERE territory_code=$1 AND status='active' AND ends_at>NOW()",code)
+                if active: return await update.message.reply_text(f'برای این قلمرو نبرد فعال وجود دارد: {active}')
+                battle=await con.fetchrow("INSERT INTO guild_territory_battles(territory_code,attacker_guild,defender_guild,ends_at) VALUES($1,$2,$3,NOW()+INTERVAL '15 minutes') RETURNING id",code,member['id'],t['owner_guild_id'])
+                await con.execute("INSERT INTO territory_actions(territory_code,guild_id,action,actor_id) VALUES($1,$2,'battle_started',$3)",code,member['id'],uid)
+            return await update.message.reply_text(f"⚔️ نبرد تصرف {code} آغاز شد. شناسه نبرد: {battle['id']} — مدت: ۱۵ دقیقه. اعضای گیلد با /territory hit {code} شرکت کنند.")
+        if action=='hit' and len(args)>=2:
+            code=args[1][:40]
+            async with con.transaction():
+                battle=await con.fetchrow("SELECT * FROM guild_territory_battles WHERE territory_code=$1 AND status='active' AND ends_at>NOW() ORDER BY id DESC LIMIT 1 FOR UPDATE",code)
+                if not battle: return await update.message.reply_text('نبرد فعالی برای این قلمرو نیست.')
+                if member['id'] not in (battle['attacker_guild'],battle['defender_guild']): return await update.message.reply_text('گیلد شما در این نبرد حضور ندارد.')
+                if battle['defender_guild'] is None and member['id']!=battle['attacker_guild']: return await update.message.reply_text('گیلد مدافع وجود ندارد.')
+                cooldown=await con.fetchval("SELECT last_action>NOW()-INTERVAL '30 seconds' FROM territory_battle_actions WHERE battle_id=$1 AND telegram_id=$2 FOR UPDATE",battle['id'],uid)
+                if cooldown: return await update.message.reply_text('هر عضو هر ۳۰ ثانیه یک اقدام دارد.')
+                await con.execute("INSERT INTO territory_battle_actions(battle_id,telegram_id,last_action) VALUES($1,$2,NOW()) ON CONFLICT(battle_id,telegram_id) DO UPDATE SET last_action=NOW()",battle['id'],uid)
+                pl=await con.fetchrow('SELECT level,str_stat,agi FROM players WHERE telegram_id=$1',uid)
+                mode=args[0]; base=max(5,min(100,10+pl['level']+pl['str_stat']+pl['agi']))
+                score=base if mode in ('hit','attack') else (max(4,base//2) if mode=='defend' else max(3,base//3))
+                col='attacker_score' if member['id']==battle['attacker_guild'] else 'defender_score'
+                await con.execute(f'UPDATE guild_territory_battles SET {col}={col}+$2 WHERE id=$1',battle['id'],score)
+            return await update.message.reply_text(f'🛡 اقدام ثبت شد: {score} امتیاز. نتیجه پس از پایان زمان نبرد محاسبه می‌شود.')
+        if action=='status' and len(args)>=2:
+            row=await con.fetchrow("SELECT * FROM guild_territory_battles WHERE territory_code=$1 ORDER BY id DESC LIMIT 1",args[1][:40])
+            if not row: return await update.message.reply_text('برای این قلمرو نبردی ثبت نشده است.')
+            return await update.message.reply_text(f"⚔️ نبرد {row['id']} | مهاجم: {row['attacker_score']} | مدافع: {row['defender_score']} | وضعیت: {row['status']} | پایان: {row['ends_at']}")
+        return await update.message.reply_text('روش‌ها: /territory list | /territory attack code | /territory hit code | /territory status code')
+
+async def guildwar_action_command(update, context):
+    uid=update.effective_user.id; args=context.args or []
+    if not args: return await update.message.reply_text('روش: /guildwar ID | /guildwar attack ID | /guildwar defend ID | /guildwar support ID | /guildwar status ID')
+    if args[0] in ('hit','attack','defend','support','status'):
+        if len(args)<2 or not args[1].isdigit(): return await update.message.reply_text('شناسه جنگ معتبر نیست.')
+        wid=int(args[1])
+        async with db.pool.acquire() as con:
+            if args[0]=='status':
+                w=await con.fetchrow('SELECT * FROM guild_wars WHERE id=$1',wid)
+                if not w: return await update.message.reply_text('جنگ پیدا نشد.')
+                return await update.message.reply_text(f"⚔️ جنگ {wid} | مهاجم: {w['challenger_score']} | مدافع: {w['target_score']} | وضعیت: {w['status']} | پایان: {w['ends_at']}")
+            async with con.transaction():
+                w=await con.fetchrow("SELECT * FROM guild_wars WHERE id=$1 AND status='active' AND ends_at>NOW() FOR UPDATE",wid)
+                if not w: return await update.message.reply_text('جنگ فعال پیدا نشد یا زمان آن تمام شده است.')
+                m=await con.fetchrow('SELECT guild_id FROM guild_members WHERE telegram_id=$1',uid)
+                if not m or m['guild_id'] not in (w['challenger_guild'],w['target_guild']): return await update.message.reply_text('گیلد شما در این جنگ نیست.')
+                recent=await con.fetchval("SELECT last_action>NOW()-INTERVAL '30 seconds' FROM guild_war_actions WHERE war_id=$1 AND telegram_id=$2 FOR UPDATE",wid,uid)
+                if recent: return await update.message.reply_text('هر عضو هر ۳۰ ثانیه یک اقدام دارد.')
+                await con.execute("INSERT INTO guild_war_actions(war_id,telegram_id,last_action) VALUES($1,$2,NOW()) ON CONFLICT(war_id,telegram_id) DO UPDATE SET last_action=NOW()",wid,uid)
+                pl=await con.fetchrow('SELECT level,str_stat,agi FROM players WHERE telegram_id=$1',uid)
+                mode=args[0]; base=max(5,min(100,10+pl['level']+pl['str_stat']+pl['agi']))
+                score=base if mode in ('hit','attack') else (max(4,base//2) if mode=='defend' else max(3,base//3))
+                col='challenger_score' if m['guild_id']==w['challenger_guild'] else 'target_score'
+                await con.execute(f'UPDATE guild_wars SET {col}={col}+$2 WHERE id=$1',wid,score)
+        return await update.message.reply_text(f'⚔️ اقدام تاکتیکی «{mode}» ثبت شد: {score} امتیاز. حمله امتیاز کامل، دفاع و پشتیبانی امتیاز کمتر دارند.')
+    return await guildwar_invite_command(update,context)
+
+async def guildwar_invite_command(update, context):
+    # Preserve the original invite behavior.
+    args=context.args
+    if not args or not args[0].isdigit(): return await update.message.reply_text('روش: /guildwar شناسه_گیلد_حریف')
+    uid=update.effective_user.id; target_gid=int(args[0])
+    async with db.pool.acquire() as con:
+        mine=await con.fetchrow("SELECT g.id,g.name FROM guilds g JOIN guild_members m ON m.guild_id=g.id WHERE m.telegram_id=$1 AND m.role='leader'",uid)
+        target=await con.fetchrow('SELECT id,name FROM guilds WHERE id=$1',target_gid)
+        if not mine: return await update.message.reply_text('فقط رهبر گیلد می‌تواند دعوت جنگ بدهد.')
+        if not target or target_gid==mine['id']: return await update.message.reply_text('گیلد مقصد معتبر نیست.')
+        exists=await con.fetchval("SELECT id FROM guild_wars WHERE status IN ('pending','active') AND ((challenger_guild=$1 AND target_guild=$2) OR (challenger_guild=$2 AND target_guild=$1))",mine['id'],target_gid)
+        if exists: return await update.message.reply_text('برای این دو گیلد دعوت یا جنگ فعالی وجود دارد.')
+        war=await con.fetchrow("INSERT INTO guild_wars(challenger_guild,target_guild) VALUES($1,$2) RETURNING id",mine['id'],target_gid)
+        leaders=await con.fetch("SELECT telegram_id FROM guild_members WHERE guild_id=$1 AND role='leader'",target_gid)
+    markup=kb([[('پذیرش',f"gwar:accept:{war['id']}")],[('رد',f"gwar:decline:{war['id']}")]])
+    sent=False
+    for leader in leaders:
+        try: await context.bot.send_message(leader['telegram_id'],f"⚔️ گیلد {mine['name']} درخواست جنگ داده است.",reply_markup=markup); sent=True
+        except Exception: pass
+    await update.message.reply_text('دعوت جنگ ثبت و ارسال شد.' if sent else 'دعوت ثبت شد؛ رهبر مقصد باید ربات را باز کرده باشد.')
+
+async def events_command(update, context):
+    async with db.pool.acquire() as con:
+        await con.execute("UPDATE world_events SET status='active' WHERE status='scheduled' AND starts_at<=NOW() AND (ends_at IS NULL OR ends_at>NOW())")
+        await con.execute("UPDATE world_events SET status='ended' WHERE status='active' AND ends_at<=NOW()")
+        rows=await con.fetch("SELECT title,description,status,starts_at,ends_at FROM world_events WHERE status IN ('scheduled','active') ORDER BY starts_at NULLS LAST LIMIT 15")
+    if not rows: return await update.message.reply_text('🌍 رویداد فعالی ثبت نشده است.')
+    await update.message.reply_text('🌍 رویدادهای جهان\n'+'\n\n'.join(f"{r['title']} — {r['status']}\n{r['description']}\nشروع: {r['starts_at']} | پایان: {r['ends_at']}" for r in rows))
+
+async def eventcreate_command(update, context):
+    if update.effective_user.id!=OWNER_ID: return await update.message.reply_text('⛔ فقط مالک بازی.')
+    if len(context.args)<4: return await update.message.reply_text('روش: /eventcreate code مدت_دقیقه عنوان | توضیحات\nنمونه: /eventcreate rift 60 شکاف_جهان رویداد ویژه')
+    code=context.args[0][:40]
+    try: minutes=int(context.args[1])
+    except ValueError: return await update.message.reply_text('مدت باید عدد باشد.')
+    if not 1<=minutes<=10080: return await update.message.reply_text('مدت باید بین ۱ تا ۱۰۰۸۰ دقیقه باشد.')
+    title=context.args[2].replace('_',' ')[:80]; description=' '.join(context.args[3:])[:500]
+    async with db.pool.acquire() as con:
+        row=await con.fetchrow("INSERT INTO world_events(event_code,title,description,status,starts_at,ends_at) VALUES($1,$2,$3,'active',NOW(),NOW()+($4||' minutes')::interval) RETURNING id",code,title,description,minutes)
+    await update.message.reply_text(f'✅ رویداد «{title}» فعال شد. شناسه: {row["id"]}. نمایش با /events')
+
+async def npcstatus_command(update, context):
+    async with db.pool.acquire() as con:
+        rows=await con.fetch('SELECT npc_code,mood,energy,activity,updated_at FROM npc_daily_state ORDER BY npc_code')
+    names={k:v[0] for k,v in NPCS.items()}
+    lines=['🏘 وضعیت زنده NPCهای جهان']
+    for r in rows:
+        lines.append(f"• {names.get(r['npc_code'],r['npc_code'])}: {r['activity']} | حال‌وهوا: {r['mood']} | انرژی: {r['energy']}٪")
+    await update.message.reply_text('\n'.join(lines))
+
+async def npcgroup_command(update, context):
+    chat=update.effective_chat
+    if not chat or chat.type=='private': return await update.message.reply_text('فقط در گروه قابل استفاده است.')
+    member=await context.bot.get_chat_member(chat.id,update.effective_user.id)
+    if member.status not in ('administrator','creator'): return await update.message.reply_text('فقط مدیر گروه می‌تواند تنظیم کند.')
+    if not context.args or context.args[0] not in ('on','off'): return await update.message.reply_text('روش: /npcgroup on 10 یا /npcgroup off')
+    enabled=context.args[0]=='on'; interval=10
+    if enabled:
+        try: interval=int(context.args[1]) if len(context.args)>1 else 10
+        except ValueError: interval=0
+        if not 1<=interval<=40: return await update.message.reply_text('فاصله باید بین ۱ تا ۴۰ دقیقه باشد.')
+    async with db.pool.acquire() as con:
+        await con.execute("INSERT INTO npc_group_settings(chat_id,enabled,interval_minutes,next_post_at) VALUES($1,$2,$3,NOW()+($3||' minutes')::interval) ON CONFLICT(chat_id) DO UPDATE SET enabled=EXCLUDED.enabled,interval_minutes=EXCLUDED.interval_minutes,next_post_at=EXCLUDED.next_post_at",chat.id,enabled,interval)
+    await update.message.reply_text('گفت‌وگوی دوره‌ای NPC فعال شد.' if enabled else 'گفت‌وگوی دوره‌ای NPC خاموش شد.')
+
+async def npc_group_worker(app):
+    while True:
+        try:
+            async with db.pool.acquire() as con:
+                await con.execute("UPDATE world_events SET status='active' WHERE status='scheduled' AND starts_at<=NOW() AND (ends_at IS NULL OR ends_at>NOW())")
+                await con.execute("UPDATE world_events SET status='ended' WHERE status='active' AND ends_at<=NOW()")
+                # Lightweight autonomous daily routines: NPC mood, energy and activity evolve on the server.
+                await con.execute("""UPDATE npc_daily_state SET
+                    activity=CASE npc_code WHEN 'farmer' THEN (ARRAY['رسیدگی به مزرعه','برداشت گیاهان','تحویل محصول به بازار'])[1+floor(random()*3)::int]
+                    WHEN 'merchant' THEN (ARRAY['بررسی قیمت‌ها','چیدن اجناس بازار','مذاکره با تأمین‌کننده'])[1+floor(random()*3)::int]
+                    WHEN 'guard' THEN (ARRAY['گشت در دروازه','بررسی مسیرها','استراحت در برج نگهبانی'])[1+floor(random()*3)::int]
+                    WHEN 'blacksmith' THEN (ARRAY['آهنگری','تعمیر تجهیزات','آماده‌سازی سفارش‌ها'])[1+floor(random()*3)::int]
+                    WHEN 'librarian' THEN (ARRAY['مطالعه اسناد','مرتب‌سازی کتابخانه','پژوهش درباره قاره‌ها'])[1+floor(random()*3)::int]
+                    WHEN 'ranger' THEN (ARRAY['ردیابی موجودات','گشت در جنگل','بررسی ردپاها'])[1+floor(random()*3)::int]
+                    ELSE (ARRAY['استخراج منابع','آماده‌سازی معجون','کار روزانه'])[1+floor(random()*3)::int] END,
+                    mood=(ARRAY['آرام','کنجکاو','خسته اما امیدوار','پرانرژی','محتاط'])[1+floor(random()*5)::int],
+                    energy=LEAST(100,GREATEST(20,energy+10)),updated_at=NOW()
+                    WHERE updated_at<NOW()-INTERVAL '20 minutes'""")
+                # Resolve expired guild wars; ties keep both guilds' rating unchanged.
+                expired=await con.fetch("SELECT * FROM guild_wars WHERE status='active' AND ends_at<=NOW() FOR UPDATE SKIP LOCKED LIMIT 20")
+                for w in expired:
+                    if w['challenger_score']>w['target_score']:
+                        await con.execute('UPDATE guilds SET rating=rating+25,treasury=treasury+100 WHERE id=$1',w['challenger_guild'])
+                        await con.execute('UPDATE guilds SET rating=GREATEST(0,rating-15) WHERE id=$1',w['target_guild'])
+                        result='challenger_won'
+                    elif w['target_score']>w['challenger_score']:
+                        await con.execute('UPDATE guilds SET rating=rating+25,treasury=treasury+100 WHERE id=$1',w['target_guild'])
+                        await con.execute('UPDATE guilds SET rating=GREATEST(0,rating-15) WHERE id=$1',w['challenger_guild'])
+                        result='target_won'
+                    else: result='draw'
+                    await con.execute('UPDATE guild_wars SET status=$2,resolved_at=NOW() WHERE id=$1',w['id'],result)
+                # Resolve territory battles and transfer ownership only to the winning attacker.
+                battles=await con.fetch("SELECT * FROM guild_territory_battles WHERE status='active' AND ends_at<=NOW() FOR UPDATE SKIP LOCKED LIMIT 20")
+                for b in battles:
+                    if b['attacker_score']>b['defender_score']:
+                        await con.execute('UPDATE world_territories SET owner_guild_id=$2,updated_at=NOW() WHERE territory_code=$1',b['territory_code'],b['attacker_guild'])
+                        await con.execute("INSERT INTO territory_actions(territory_code,guild_id,action) VALUES($1,$2,'captured')",b['territory_code'],b['attacker_guild'])
+                        status='attacker_won'
+                    elif b['defender_score']>b['attacker_score']: status='defender_won'
+                    else: status='draw'
+                    await con.execute('UPDATE guild_territory_battles SET status=$2 WHERE id=$1',b['id'],status)
+                # Autonomous NPC supply-chain trades: NPC producers sell stock to the town merchant.
+                suppliers=await con.fetch('SELECT npc_code,item_code,stock FROM npc_supplier_stock WHERE stock>0 ORDER BY random() LIMIT 4')
+                for supplier in suppliers:
+                    qty=min(supplier['stock'],1+int(random.random()*3)); price=1
+                    await con.execute('UPDATE npc_supplier_stock SET stock=stock-$3 WHERE npc_code=$1 AND item_code=$2',supplier['npc_code'],supplier['item_code'],qty)
+                    await con.execute('UPDATE npc_market_stock SET stock=LEAST(500,stock+$2),updated_at=NOW() WHERE item_code=$1',supplier['item_code'],qty)
+                    await con.execute("INSERT INTO npc_economy_log(seller_npc,buyer_npc,item_code,quantity,unit_price) VALUES($1,'merchant',$2,$3,$4)",supplier['npc_code'],supplier['item_code'],qty,price)
+                await con.execute("UPDATE npc_supplier_stock SET stock=LEAST(250,stock+1+floor(random()*2)::int) WHERE random()<0.25")
+                rows=await con.fetch('SELECT chat_id,interval_minutes FROM npc_group_settings WHERE enabled=TRUE AND next_post_at<=NOW() LIMIT 20')
+                for r in rows:
+                    cast=[('farmer','کشاورز'),('merchant','تاجر'),('guard','نگهبان'),('blacksmith','آهنگر'),('librarian','کتابدار'),('ranger','ردیاب')]
+                    a,b=random.sample(cast,2)
+                    async with con.transaction():
+                        mem=await con.fetchrow('SELECT dialogue FROM npc_world_memory WHERE (npc_a=$1 AND npc_b=$2) OR (npc_a=$2 AND npc_b=$1) ORDER BY id DESC LIMIT 1',a[0],b[0])
+                        states=await con.fetch('SELECT npc_code,mood,activity FROM npc_daily_state WHERE npc_code IN ($1,$2)',a[0],b[0])
+                        state_text='؛ '.join(f"{x['npc_code']}: {x['mood']}، {x['activity']}" for x in states)
+                    prompt=(f'یک مکالمه زنده و طبیعی فارسی بین دو NPC بازی فانتزی بساز؛ هر کدام شخصیت و هدف خودش را داشته باشد، به حرف قبلی پاسخ دهد و موضوع را ادامه دهد.\n{a[1]} و {b[1]}\nوضعیت روز: {state_text}\nگفتگوی قبلی: {(mem["dialogue"] if mem else "امروز تازه همدیگر را دیده‌اند.")}\nحداکثر ۷۰ کلمه. فقط دیالوگ با نام گوینده. هیچ معامله، جایزه یا تغییر وضعیت بازی را ادعا نکن.')
+                    line=await gemini_text(prompt)
+                    if line:
+                        await app.bot.send_message(chat_id=r['chat_id'],text='🗨️ '+line)
+                        async with con.transaction():
+                            await con.execute('INSERT INTO npc_group_log(chat_id,message) VALUES($1,$2)',r['chat_id'],line)
+                            await con.execute('INSERT INTO npc_world_memory(npc_a,npc_b,topic,dialogue) VALUES($1,$2,$3,$4)',a[0],b[0],'گفتگوی شهری',line)
+                            await con.execute("UPDATE npc_daily_state SET energy=GREATEST(0,energy-2),updated_at=NOW(),activity='گفت‌وگو با ساکنان' WHERE npc_code IN ($1,$2)",a[0],b[0])
+                    await con.execute("UPDATE npc_group_settings SET next_post_at=NOW()+($2||' minutes')::interval WHERE chat_id=$1",r['chat_id'],r['interval_minutes'])
+        except asyncio.CancelledError: raise
+        except Exception: log.exception('NPC group worker failed')
+        await asyncio.sleep(30)
 
 
-async def post_init(app): await db.connect(); await db.initialize(); log.info('Database initialized')
-async def post_shutdown(app): await db.close()
+async def travel_command(update, context):
+    if not context.args: return await update.message.reply_text('روش: /travel کد_منطقه | مقصدهای مجاور: /where')
+    await update.message.reply_text(await world_travel(db.pool, update.effective_user.id, context.args[0]))
+
+async def where_command(update, context):
+    uid=update.effective_user.id
+    result=await world_where(db.pool, uid)
+    note=await record_explore(db.pool,uid)
+    await update.message.reply_text(result+(('\n'+note) if note else ''))
+
+async def npcsim_command(update, context):
+    async with db.pool.acquire() as con:
+        rows=await con.fetch("SELECT a.display_name,a.current_region,a.energy,a.mood,a.goal,a.last_action,w.name FROM npc_agents a LEFT JOIN world_regions w ON w.code=a.current_region ORDER BY a.display_name")
+    await update.message.reply_text('🤖 وضعیت NPCها\n'+'\n'.join(f"{r['display_name']} | {r['name'] or r['current_region']} | انرژی {r['energy']} | {r['mood']}\nهدف: {r['goal']} — آخرین کار: {r['last_action'] or 'هنوز کاری ثبت نشده'}" for r in rows))
+
+async def hunt_command(update, context):
+    action=context.args[0].lower() if context.args else 'attack'
+    skill=context.args[1] if len(context.args)>1 and action=='skill' else None
+    await update.message.reply_text(await world_hunt(db.pool, update.effective_user.id, action, skill))
+
+async def bestiary_command(update, context):
+    await update.message.reply_text(await world_bestiary(db.pool, update.effective_user.id))
+
+async def contract_command(update, context):
+    await update.message.reply_text(await daily_contract(db.pool, update.effective_user.id))
+
+async def contract_accept_command(update, context):
+    await update.message.reply_text(await accept_contract(db.pool, update.effective_user.id))
+
+async def contract_claim_command(update, context):
+    await update.message.reply_text(await claim_contract(db.pool, update.effective_user.id))
+
+async def eventjoin_command(update, context):
+    await update.message.reply_text(await join_event(db.pool, update.effective_user.id))
+
+async def eventstatus_command(update, context):
+    await update.message.reply_text(await event_status(db.pool, update.effective_user.id))
+
+async def eventclaim_command(update, context):
+    await update.message.reply_text(await claim_event(db.pool, update.effective_user.id))
+
+async def eventattack_command(update, context):
+    if not context.args or not context.args[0].isdigit():
+        return await update.message.reply_text('روش استفاده: /eventattack ID — شناسه را از /worldevents بردار.')
+    stance=context.args[1].lower() if len(context.args)>1 else 'attack'
+    await update.message.reply_text(await world_event_attack(db.pool, update.effective_user.id, int(context.args[0]), stance))
+
+async def craft_v18_command(update, context):
+    if not context.args: return await update.message.reply_text('روش: /craft potion [تعداد] یا /craft iron_sword [تعداد]')
+    try: qty=int(context.args[1]) if len(context.args)>1 else 1
+    except ValueError: return await update.message.reply_text('تعداد باید عدد باشد.')
+    await update.message.reply_text(await world_craft(db.pool, update.effective_user.id, context.args[0], qty))
+
+async def prices_command(update, context):
+    await update.message.reply_text(await world_prices(db.pool))
+
+async def worldevents_command(update, context):
+    await update.message.reply_text(await active_events(db.pool))
+
+async def post_init(app):
+    await db.connect(); await db.initialize(); await initialize_v16(db.pool); await initialize_v17(db.pool); await initialize_v18(db.pool); await initialize_v21(db.pool); log.info('Database initialized (V21 phase-specific boss abilities)')
+    app.bot_data['npc_worker']=asyncio.create_task(npc_group_worker(app))
+    app.bot_data['npc_autonomy_worker']=asyncio.create_task(npc_autonomy_worker(app, db))
+    app.bot_data['world_content_worker']=asyncio.create_task(event_worker(db.pool))
+async def post_shutdown(app):
+    task=app.bot_data.get('npc_worker')
+    if task: task.cancel()
+    task2=app.bot_data.get('npc_autonomy_worker')
+    if task2: task2.cancel()
+    task3=app.bot_data.get('world_content_worker')
+    if task3: task3.cancel()
+    await db.close()
 def run():
     if not BOT_TOKEN: raise RuntimeError('BOT_TOKEN در متغیرهای Railway تنظیم نشده است.')
     app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('hunt',hunt_command)); app.add_handler(CommandHandler('bestiary',bestiary_command)); app.add_handler(CommandHandler('contract',contract_command)); app.add_handler(CommandHandler('contract_accept',contract_accept_command)); app.add_handler(CommandHandler('contract_claim',contract_claim_command)); app.add_handler(CommandHandler('eventjoin',eventjoin_command)); app.add_handler(CommandHandler('eventstatus',eventstatus_command)); app.add_handler(CommandHandler('eventclaim',eventclaim_command)); app.add_handler(CommandHandler('eventattack',eventattack_command)); app.add_handler(CommandHandler('craft',craft_v18_command)); app.add_handler(CommandHandler('prices',prices_command)); app.add_handler(CommandHandler('worldevents',worldevents_command)); app.add_handler(CommandHandler('petcapture',petcapture_command)); app.add_handler(CommandHandler('petname',petname_command)); app.add_handler(CommandHandler('petactive',petactive_command)); app.add_handler(CommandHandler('petlist',petlist_command)); app.add_handler(CommandHandler('partycreate',partycreate_command)); app.add_handler(CommandHandler('allocate',allocate_command)); app.add_handler(CommandHandler('partyjoin',partyjoin_command)); app.add_handler(CommandHandler('partystart',partystart_command)); app.add_handler(CommandHandler('partystatus',party_status_command)); app.add_handler(CommandHandler('partyattack',partyattack_command)); app.add_handler(CommandHandler('partyguard',partyguard_command)); app.add_handler(CommandHandler('partyheal',partyheal_command)); app.add_handler(CommandHandler('map',map_command)); app.add_handler(CommandHandler('travel',travel_command)); app.add_handler(CommandHandler('where',where_command)); app.add_handler(CommandHandler('npcs',npcsim_command)); app.add_handler(CommandHandler('quests',quests_command)); app.add_handler(CommandHandler('questaccept',quest_accept_command)); app.add_handler(CommandHandler('questclaim',quest_claim_command)); app.add_handler(CommandHandler('card',card_command)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_action_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CommandHandler('talknpc',talknpc_command)); app.add_handler(CommandHandler('npcbuy',npc_buy_command)); app.add_handler(CommandHandler('alliance',alliance_command)); app.add_handler(CommandHandler('territory',territory_command)); app.add_handler(CommandHandler('npcgroup',npcgroup_command)); app.add_handler(CommandHandler('npcstatus',npcstatus_command)); app.add_handler(CommandHandler('events',events_command)); app.add_handler(CommandHandler('eventcreate',eventcreate_command)); app.add_handler(CallbackQueryHandler(on_cb))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 if __name__=='__main__': run()
