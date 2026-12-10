@@ -1,5 +1,11 @@
 from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    def rtl(value): return get_display(arabic_reshaper.reshape(str(value)))
+except Exception:
+    def rtl(value): return str(value)
 
 CONTINENTS = [
  ('الدوریا','قاره آغاز و جنگل‌های کهن'),('آتش‌فام','سرزمین آتشفشان‌ها و آهنگران'),
@@ -17,8 +23,8 @@ def make_world_map(region_counts=None, discovered=None, output='/tmp/infinite_wo
         title=ImageFont.truetype(str(font_path),42); head=ImageFont.truetype(str(font_path),27); body=ImageFont.truetype(str(font_path),19)
     except Exception:
         title=head=body=ImageFont.load_default()
-    d.text((W//2,35),'INFINITE WORLD — WORLD ATLAS',font=title,fill=(230,235,255),anchor='mt')
-    d.text((W//2,95),'نقشه هشت قاره',font=head,fill=(130,210,220),anchor='mt')
+    d.text((W//2,35),rtl('INFINITE WORLD — WORLD ATLAS'),font=title,fill=(230,235,255),anchor='mt')
+    d.text((W//2,95),rtl('نقشه هشت قاره'),font=head,fill=(130,210,220),anchor='mt')
     coords=[(90,180),(740,180),(90,375),(740,375),(90,570),(740,570),(90,765),(740,765)]
     for i,((name,desc),(x,y)) in enumerate(zip(CONTINENTS,coords)):
         w,h=560,155; count=region_counts.get(name,region_counts.get(aliases.get(name,''),0)); unlocked=count>0
@@ -28,8 +34,8 @@ def make_world_map(region_counts=None, discovered=None, output='/tmp/infinite_wo
         cx=x+75; cy=y+77
         d.ellipse((cx-38,cy-28,cx+38,cy+28),fill=(54,125,94) if unlocked else (66,75,91),outline=(170,205,170),width=2)
         d.ellipse((cx-18,cy-18,cx+22,cy+16),fill=(80,145,112) if unlocked else (85,95,110))
-        d.text((x+135,y+20),f'{i+1:02d}  {name}',font=head,fill=(245,235,205))
-        d.text((x+135,y+62),desc,font=body,fill=(190,205,220))
-        d.text((x+135,y+105),f'مناطق ثبت‌شده: {count}  |  '+('در دسترس' if count else 'در انتظار اکتشاف'),font=body,fill=(130,220,180) if count else (170,170,180))
-    d.text((W//2,965),'نقشه نمایشی جهان — مسیرهای دقیق سفر از فهرست مناطق بازی انتخاب می‌شوند.',font=body,fill=(150,165,190),anchor='mm')
+        d.text((x+135,y+20),rtl(f'{i+1:02d}  {name}'),font=head,fill=(245,235,205))
+        d.text((x+135,y+62),rtl(desc),font=body,fill=(190,205,220))
+        d.text((x+135,y+105),rtl(f'مناطق ثبت‌شده: {count}  |  '+('در دسترس' if count else 'در انتظار اکتشاف')),font=body,fill=(130,220,180) if count else (170,170,180))
+    d.text((W//2,965),rtl('نقشه جهان — مسیرهای دقیق سفر از فهرست مناطق بازی انتخاب می‌شوند.'),font=body,fill=(150,165,190),anchor='mm')
     im.save(output,'PNG'); return output

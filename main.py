@@ -1,11 +1,12 @@
 import logging, random, datetime, asyncio
 from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as K
-from telegram.ext import Application,CommandHandler,CallbackQueryHandler,ContextTypes
+from telegram.ext import Application,CommandHandler,CallbackQueryHandler,ContextTypes,MessageHandler,filters
 from config import BOT_TOKEN,OWNER_ID
 from database import Database
 from world_systems_v9 import CONTINENTS, daily_offers, format_card
 from ai_world import NPCS, npc_reply, gemini_text
-from card_renderer import make_character_card
+from ai_living_world import CONTINENTS, initialize as initialize_living_world, generate_continent, continent_status, discover_location, player_locations, npc_chat, npc_list_for_player
+from card_renderer import make_character_card, make_info_card
 from pet_renderer import make_pet_training_card
 from map_renderer import make_world_map
 from progression_v14 import grant_exp
@@ -14,6 +15,8 @@ from world_engine_v17 import initialize_v17, travel as world_travel, where as wo
 from world_content_v18 import initialize_v18
 from world_content_v20 import hunt as world_hunt, bestiary as world_bestiary, daily_contract, accept_contract, craft as world_craft, prices as world_prices, event_worker, active_events, claim_contract, join_event, event_status, claim_event, record_explore, record_trade
 from world_content_v21 import initialize_v21, event_attack as world_event_attack
+from world_content_v22 import initialize_v22, get_progress as eldoria_progress, set_flag as eldoria_set_flag, ELDORIA
+from eldoria_v28 import initialize_v28, initialize_v29, handle as handle_eldoria_v28, NEW_PLACES
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 log=logging.getLogger('infinite_world'); db=Database()
@@ -21,7 +24,7 @@ RACES={'human':'انسان','demon':'شیطان‌زاد','elf':'الف','dragon
 CLASSES={'mage':'جادوگر','warrior':'جنگجو','archer':'کماندار','assassin':'قاتل'}
 
 def kb(rows): return K([[B(t,callback_data=d) for t,d in row] for row in rows])
-def home(): return kb([[('👤 شخصیت','profile'),('📊 وضعیت','status')],[('🖼️ کارت گرافیکی','graphic_card')],[('🧭 جهان','world'),('📜 مأموریت‌ها','quests')],[('⚔️ نبرد تمرینی','fight'),('🐾 همراه','pet')],[('🎒 کوله‌پشتی','bag'),('🏪 بازار','market')],[('🏰 گیلد','guild'),('⚔️ سیاه‌چال','dungeon')],[('🛡️ تجهیزات','equipment'),('🧪 ساخت آیتم','craft')],[('🏡 خانه','house'),('🧑‍🌾 مشاغل','jobs')],[('✨ استعداد','talent'),('📖 مهارت‌ها','skills')],[('🌟 بیداری','awakening'),('🏆 دستاوردها','achievements')],[('🎁 جایزه روزانه','daily'),('🗨️ NPCها','npc')],[('🧑‍🤝‍🧑 بازار بازیکنان','player_market')],[('⚙️ تنظیمات','settings')]])
+def home(): return kb([[('👤 پرونده شخصیت','profile'),('📊 وضعیت و آمار','status')],[('📖 داستان و دفترچه','story'),('🌍 ورود به جهان','world')],[('🗨️ گفتگو با NPC','npc'),('🐾 همراهان','pet')],[('🎒 کوله‌پشتی','bag'),('🛡️ تجهیزات','equipment')],[('⚔️ نبرد','fight'),('🌀 سیاه‌چال','dungeon')],[('✨ استعداد و مهارت','talent'),('🌟 بیداری','awakening')],[('🏰 گیلد','guild'),('🏪 بازار','market')],[('📜 مأموریت‌ها','quests'),('🗺️ اطلس جهان','world:atlas')],[('🏡 خانه','house'),('🧑‍🌾 مشاغل','jobs')],[('🏆 دستاوردها','achievements'),('🎁 جایزه روزانه','daily')],[('🧑‍🤝‍🧑 بازار بازیکنان','player_market')],[('⚙️ تنظیمات','settings')]])
 def back(dest='home'): return kb([[('⬅️ بازگشت',dest)]])
 def duel_actions(duel_id):
     return kb([[('⚔️ حمله عادی',f'duel:attack:{duel_id}'),('✨ مهارت‌ها',f'duel:skills:{duel_id}')],[('🛡️ دفاع',f'duel:guard:{duel_id}'),('📊 وضعیت',f'duel:status:{duel_id}')]])
@@ -224,18 +227,32 @@ async def on_cb(u,c):
                 await con.execute("UPDATE market_listings SET status='sold' WHERE id=$1",listing_id)
         return await say(q,f"✅ خرید انجام شد: {row['item_name']} × {row['quantity']}\nپرداخت: {total} طلا",back('player_market'))
     if d=='npc':
-        return await say(q,'🗨️ ساکنان دهکده\nبا کدام شخصیت صحبت می‌کنی؟',kb([[('👨‍🌾 کشاورز','npc:farmer'),('🧙 کتابدار','npc:librarian')],[('🛒 تاجر','npc:merchant'),('🛡️ نگهبان','npc:guard')],[('🛒 بازار NPC','npcmarket')],[('⬅️ منو','home')]]))
+        c.user_data.pop('talking_npc',None)
+        async with db.pool.acquire() as con:
+            npc_rows=await con.fetch('SELECT npc_code,affinity FROM story_npc_relationships WHERE telegram_id=$1 ORDER BY affinity DESC LIMIT 10',uid)
+        affinity={r['npc_code']:r['affinity'] for r in npc_rows}
+        labels=[('elder','👴 پیرمرد مرموز'),('eldoria_elder','🧓 سامیار، پیر چاه'),('eldoria_ranger','🏹 رها، دیده‌بان'),('eldoria_smith','⚒️ وهان، آهنگر'),('eldoria_herbalist','🌿 میرا، گیاه‌شناس'),('eldoria_keeper','🗿 نگهبان بلورین'),('farmer','👨‍🌾 کشاورز'),('librarian','🧙 کتابدار'),('merchant','🛒 تاجر'),('guard','🛡️ نگهبان'),('ranger','🏹 محیط‌بان'),('blacksmith','⚒️ آهنگر'),('miner','⛏️ معدن‌کار'),('woodcutter','🪓 چوب‌بر'),('alchemist','⚗️ کیمیاگر')]
+        lines=['هر ساکن شغل، خلق‌وخو و رابطه جداگانه‌ای با تو دارد. یکی را انتخاب کن؛ سپس پیام معمولی بفرست.']+[f'{name} | رابطه: {affinity.get(code,0)}' for code,name in labels]
+        path=make_info_card('ساکنان جهان',lines,'LIVING WORLD / NPC ARCHIVE')
+        buttons=[[(labels[i][1],'npc:'+labels[i][0]),(labels[i+1][1],'npc:'+labels[i+1][0])] for i in range(0,len(labels),2)]
+        buttons += [[('📖 داستان و دفترچه','story')],[('⬅️ منو','home')]]
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🗨️ با انتخاب هر ساکن، گفت‌وگوی آزاد آغاز می‌شود.',reply_markup=kb(buttons))
+        return
     if d.startswith('npc:'):
         code=d.split(':',1)[1]
-        dialogue={
-          'farmer':('کشاورز پیر','اگر در جنگل نجواها گیاه دارویی پیدا کردی، نگهش دار. برای ساخت معجون به کارت می‌آید.','گیاه‌چینی'),
-          'librarian':('کتابدار','در ویرانه‌های کهن نوشته‌هایی درباره قاره‌های دور وجود دارد. ماجراجویان باتجربه سرنخ‌های بیشتری پیدا می‌کنند.','اکتشاف'),
-          'merchant':('تاجر بازار','قیمت‌ها را مقایسه کن و برای خرید عجله نکن. می‌توانی کالاهایت را هم در بازار بازیکنان آگهی کنی.','بازار'),
-          'guard':('نگهبان دروازه','پیش از ورود به مناطق خطرناک، سطح و تجهیزاتت را بررسی کن.','آمادگی')}
-        if code not in dialogue: return await q.answer('شخصیت پیدا نشد.',show_alert=True)
-        name,line,topic=dialogue[code]
-        async with db.pool.acquire() as con: await con.execute('INSERT INTO npc_dialogue_log(telegram_id,npc_code,topic) VALUES($1,$2,$3)',uid,code,topic)
-        return await say(q,f'🗨️ {name}:\n«{line}»',kb([[('💬 دوباره صحبت کن',f'npc:{code}')],[('⬅️ ساکنان','npc')]]))
+        if code not in NPCS: return await q.answer('این NPC در جهان شناخته نشده است.',show_alert=True)
+        c.user_data['talking_npc']=code
+        async with db.pool.acquire() as con:
+            world=await con.fetchval('SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1',uid) or 'نامشخص'
+            rel=await con.fetchval('SELECT affinity FROM story_npc_relationships WHERE telegram_id=$1 AND npc_code=$2',uid,code) or 0
+            hist=await con.fetch('SELECT speaker,message FROM npc_chat_history WHERE telegram_id=$1 AND npc_code=$2 ORDER BY id DESC LIMIT 3',uid,code)
+        lines=[f"نام: {NPCS[code][0]}",f'ناحیه فعلی: {world}',f'رابطه: {rel}',NPCS[code][1],'پیام بعدی‌ات مستقیماً وارد گفتگو می‌شود. برای پایان /endtalk را بزن.']
+        if hist: lines.append('آخرین حرف ثبت‌شده: '+str(hist[0]['message'])[:90])
+        path=make_info_card(NPCS[code][0],lines,'NPC / PERSONAL ENCOUNTER')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='💬 گفت‌وگو آغاز شد؛ حالا پیام خودت را بنویس.',reply_markup=kb([[('📖 دفترچه داستان','story')],[('👥 تغییر NPC','npc')],[('⏹ پایان گفتگو','endtalk')]]))
+        return
     if d=='graphic_card':
         async with db.pool.acquire() as con:
             wr=await con.fetchrow("SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
@@ -458,33 +475,289 @@ async def on_cb(u,c):
                 result=f'✨ همراهت از رتبه {old} به {newrank} تکامل یافت: {evo_name}!'
         return await say(q,result,back('pet'))
 
+    if d=='endtalk': return await endtalk_callback(u,c)
+    handled = await handle_eldoria_v28(q, uid, d, db, say, kb, make_info_card)
+    if handled is not None: return handled
     if d=='home': return await say(q,'🌌 منوی INFINITE WORLD',home())
-    if d=='profile': return await say(q,f"👤 {p['character_name']}\nنژاد: {p['race']}\nکلاس: {p['class_name']}\nسطح: {p['level']}\nعنوان: {p['title'] or 'بدون عنوان'}",back())
-    if d=='status': return await say(q,f"📊 وضعیت\n❤️ HP: {p['hp']}/{p['max_hp']}\n🔷 MP: {p['mp']}/{p['max_mp']}\n⭐ EXP: {p['exp']}/{p['next_exp']}\n💰 طلا: {p['gold']}\nSTR {p['str_stat']} | AGI {p['agi']} | VIT {p['vit']}\nINT {p['int_stat']} | WIS {p['wis']} | LUK {p['luk']}",back())
+    if d=='profile':
+        async with db.pool.acquire() as con:
+            wr=await con.fetchrow("SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
+            pet=await con.fetchrow('SELECT name,rank,level FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id DESC LIMIT 1',uid)
+        path=make_character_card(p,dict(wr) if wr else None,dict(pet) if pet else None)
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='👤 پرونده ماجراجو',reply_markup=back())
+        return await q.answer()
+    if d=='status':
+        rows=[f"سلامتی: {p['hp']}/{p['max_hp']}",f"مانا: {p['mp']}/{p['max_mp']}",f"تجربه: {p['exp']}/{p['next_exp']}",f"طلا: {p['gold']}",f"قدرت: {p['str_stat']} | چابکی: {p['agi']} | استقامت: {p['vit']}",f"هوش: {p['int_stat']} | خرد: {p['wis']} | شانس: {p['luk']}"]
+        path=make_info_card('وضعیت و توانایی‌ها',rows,'PLAYER STATUS')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='📊 وضعیت ثبت‌شده شخصیت',reply_markup=back())
+        return await q.answer()
     if d=='bag':
-        items=await db.inventory(uid); return await say(q,'🎒 کوله‌پشتی\n'+('\n'.join(f"• {i['item_name']} × {i['quantity']}" for i in items) if items else 'خالی است.'),back())
+        items=await db.inventory(uid); lines=[f"{i['item_name']} × {i['quantity']}" for i in items] or ['کوله‌پشتی خالی است.','با جست‌وجو، مأموریت و نبرد آیتم به دست بیاور.']
+        path=make_info_card('کوله‌پشتی',lines,'INVENTORY / PERSONAL STORAGE')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🎒 دارایی‌های همراهت',reply_markup=back())
+        return await q.answer()
+    if d=='eldoria:overview':
+        async with db.pool.acquire() as con:
+            chapter,flags=await eldoria_progress(con,uid)
+            current=await con.fetchrow("SELECT w.name,w.code FROM player_travel t JOIN world_nodes n ON n.code=t.node_code JOIN world_regions w ON w.code=n.region_code WHERE t.telegram_id=$1",uid)
+            found=await con.fetchval('SELECT COUNT(*) FROM eldoria_discoveries WHERE telegram_id=$1',uid) or 0
+        rows=[f"موقعیت: {current['name'] if current else 'دهکده دوریا'}",f'فصل‌های ثبت‌شده: {chapter+1}',f'مکان‌های کشف‌شده: {found}/۱۳', 'الدوریا فقط نقطه شروع نیست؛ سرنخ‌ها، رابطه‌ها و انتخاب‌ها مسیرهای تازه‌ای باز می‌کنند.', 'نخستین رشته ماجرا: چاه خاموش ← جنگل نجواها ← تونل کریستالی ← تالار نگهبان']
+        path=make_info_card('الدوریا — سرزمین نخستین پیمان',rows,'ELDORIA / CONTINENT I')
+        buttons=[[('📜 فصل اول: زنگ زیر چاه','story')],[('🧭 مکان‌های قاره','eldoria:places')],[('🧑‍🤝‍🧑 ساکنان الدوریا','eldoria:npcs')],[('🧭 عملیات و مأموریت‌های فرعی','eldoria:expedition')],[('🗿 آزمون نگهبان بلورین','eldoria:trial')],[('📔 دفترچه و سرنخ‌ها','story:journal')],[('⬅️ جهان','world')]]
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='قاره اول — مسیرها را کشف کن، با ساکنان آشنا شو و راز مُهر را دنبال کن.',reply_markup=kb(buttons))
+        return await q.answer()
+    if d=='eldoria:places':
+        async with db.pool.acquire() as con:
+            cur=await con.fetchrow('SELECT region_code AS code FROM player_world WHERE telegram_id=$1',uid)
+            routes=await con.fetch("SELECT DISTINCT r.to_code,w.name,w.description,w.min_level,r.travel_minutes FROM world_routes r JOIN world_regions w ON w.code=r.to_code WHERE r.from_code=$1 ORDER BY w.min_level,w.name",cur['code'] if cur else 'eldoria_doria')
+            known={x['place_code'] for x in await con.fetch('SELECT place_code FROM eldoria_discoveries WHERE telegram_id=$1',uid)}
+        buttons=[]
+        lines=['مقصدهای متصل به موقعیت فعلی؛ مقصدهای کشف‌نشده با نشان ◇ مشخص‌اند.']
+        for r in routes:
+            tag='✓' if r['to_code'] in known else '◇'
+            buttons.append([(f"{tag} {r['name']} | سطح {r['min_level']} | {r['travel_minutes']} دقیقه",'eldoria:place:'+r['to_code'])])
+            lines.append(f"{tag} {r['name']} — خطر: {r['min_level']} | زمان مسیر: {r['travel_minutes']} دقیقه")
+        buttons += [[('🧭 عملیات فرعی','eldoria:expedition')],[('⬅️ قاره الدوریا','eldoria:overview')]]
+        path=make_info_card('نقشه مسیرهای الدوریا',lines,'ELDORIA / ROUTE NETWORK')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🧭 مقصدها از موقعیت فعلی نمایش داده می‌شوند. برای سفر، مقصد را انتخاب کن.',reply_markup=kb(buttons))
+        return
+    if d.startswith('eldoria:place:'):
+        code=d.split(':',2)[2]
+        row=next((x for x in (ELDORIA+NEW_PLACES) if x[0]==code),None)
+        if not row: return await q.answer('این مکان در نقشه الدوریا ثبت نشده.',show_alert=True)
+        ok,result=await db.travel(uid,code)
+        if not ok: return await q.answer(result,show_alert=True)
+        async with db.pool.acquire() as con:
+            await con.execute('INSERT INTO eldoria_discoveries(telegram_id,place_code) VALUES($1,$2) ON CONFLICT DO NOTHING',uid,code)
+            await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,1,$2)',uid,'مسیر سفر به '+row[1]+' را آغاز کردی.')
+        scene_by_place={'eldoria_whisper':'roots','eldoria_moon':'spring','eldoria_sunken':'ruins','eldoria_guardian':'guardian','eldoria_crystal':'guardian'}
+        actions=[]
+        if code in scene_by_place: actions.append([('👁️ بررسی رویداد این مکان','eldoria:scene:'+scene_by_place[code])])
+        if code=='eldoria_whisper': actions.append([('🗣️ صحبت با رها','npc:eldoria_ranger')])
+        if code=='eldoria_moon': actions.append([('🗣️ صحبت با میرا','npc:eldoria_herbalist')])
+        if code=='eldoria_watch': actions.append([('🗣️ صحبت با وهان','npc:eldoria_smith')])
+        if code=='eldoria_guardian': actions.append([('🗣️ روبه‌رو شدن با نگهبان','npc:eldoria_keeper')])
+        if code=='eldoria_river': actions.append([('🌊 مأموریت چراغ‌های رودآبی','eldoria:quest:river')])
+        if code=='eldoria_ashmine': actions.append([('⛏️ مأموریت معدن خاموش','eldoria:quest:mine')])
+        if code=='eldoria_broken_coast': actions.append([('⚓ مأموریت محموله گمشده','eldoria:quest:coast')])
+        if code in ('eldoria_river','eldoria_ashmine','eldoria_broken_coast'): actions.append([('🔎 بررسی عملیات این مکان','eldoria:quest:'+({'eldoria_river':'river','eldoria_ashmine':'mine','eldoria_broken_coast':'coast'}[code]))])
+        actions += [[('🧭 مکان‌های قاره','eldoria:places')],[('📔 دفترچه','story:journal')],[('🏞️ قاره الدوریا','eldoria:overview')]]
+        path=make_info_card(row[1],[row[2],f'سطح پیشنهادی: {row[4]}',f'درجه خطر: {row[3]}',f'وضعیت سفر: {result}'],'ELDORIA / DISCOVERED LOCATION')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🧭 '+row[1]+' — مکان ثبت‌شده در اطلس الدوریا',reply_markup=kb(actions))
+        return
+    if d=='eldoria:npcs':
+        buttons=[[('سامیار — پیر چاه','npc:eldoria_elder')],[('رها — دیده‌بان جنگل','npc:eldoria_ranger')],[('وهان — آهنگر دوره‌گرد','npc:eldoria_smith')],[('میرا — گیاه‌شناس','npc:eldoria_herbalist')],[('نگهبان بلورین','npc:eldoria_keeper')],[('آرمان — ماهیگیر رودآبی','npc:eldoria_fisher')],[('دارا — معدن‌کار','npc:eldoria_miner')],[('سورن — فرمانده دژ','npc:eldoria_captain')],[('نورا — دریانورد','npc:eldoria_sailor')],[('اِلما — نگهبان بایگانی','npc:eldoria_archivist')],[('⬅️ قاره','eldoria:overview')]]
+        return await say(q,'🧑‍🤝‍🧑 ساکنان شناخته‌شده الدوریا\nبعضی از آن‌ها فقط در منطقه خودشان پیدا می‌شوند؛ برای دیدارشان باید به محل زندگی‌شان سفر کنی.',kb(buttons))
+    if d.startswith('eldoria:scene:'):
+        scene=d.split(':',2)[2]
+        scenes={'roots':('ریشه‌های سه‌گانه','زیر درخت میانی جعبه‌ای با نشان سه شاخه می‌یابی. خاک تازه است؛ کسی پیش از تو اینجا بوده.'),'spring':('چشمه خاطره','آب چشمه تصویر پیرمردی را نشان می‌دهد که مُهر را به سه نگهبان سپرده است.'),'ruins':('دروازه ویرانه','سه جای خالی روی دروازه می‌بینی: حافظه، پیوند و اراده.'),'guardian':('آزمون نگهبان','نگهبان بلورین می‌گوید: «قدرتت را نشان نده؛ نشان بده چه چیزی را حاضر نیستی قربانی کنی.»')}
+        if scene not in scenes: return await q.answer('صحنه پیدا نشد.',show_alert=True)
+        title,body=scenes[scene]
+        async with db.pool.acquire() as con:
+            await eldoria_set_flag(con,uid,scene+'_seen')
+            await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,1,$2)',uid,title+' — '+body)
+        path=make_info_card(title,[body,'این رویداد در دفترچه ماجرا ثبت می‌شود.'],'ELDORIA STORY EVENT')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption=body,reply_markup=kb([[('📔 دفترچه','story:journal')],[('🏞️ قاره الدوریا','eldoria:overview')]]))
+        return await q.answer()
+    if d=='world:atlas':
+        await send_world_map(q.message,uid)
+        return await q.answer('اطلس جهان ارسال شد.')
     if d=='world':
         w=await db.world(uid); rs=await db.regions(uid)
-        text=f"🧭 {w['continent']} — {w['name']}\nرتبه خطر: {w['danger']}\nسطح فعلی: {p['level']}\n\nمقصدها:"
-        buttons=[]
+        async with db.pool.acquire() as con:
+            st=await con.fetchrow('SELECT chapter,stage FROM story_progress WHERE telegram_id=$1',uid)
+        chapter=(st['chapter'] if st else 0); stage=(st['stage'] if st else 0)
+        buttons=[[('📖 ادامه ماجرا','story')],[('🏞️ قاره الدوریا — مناطق و داستان','eldoria:overview')],[('🧭 مسیرهای شناخته‌شده','world:routes')],[('🗺️ اطلس هشت قاره','world:atlas')],[('🗣️ ساکنان این ناحیه','npc')],[('⬅️ منو','home')]]
+        path=make_info_card('جهان زنده — '+w['name'],[f"قاره: {w['continent']}",f"ناحیه: {w['name']} | خطر: {w['danger']}",f"سطح تو: {p['level']}",f"فصل داستان: {chapter+1} | مرحله: {stage}",'مسیرها، شخصیت‌ها و رویدادها با پیشرفتت باز می‌شوند.'],'INFINITE WORLD / FIELD JOURNAL')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🌍 این جهان فقط فهرست مقصدها نیست؛ هر مسیر، نشانه و ساکن می‌تواند بخشی از ماجرا باشد.',reply_markup=kb(buttons))
+        return await q.answer()
+    if d=='world:routes':
+        w=await db.world(uid); rs=await db.regions(uid); buttons=[]
         for r in rs:
-            if r['min_level']<=p['level']: buttons.append([(f"{'📍' if r['discovered'] else '❔'} {r['name']} ({r['danger']})",'travel:'+r['code'])])
-        buttons += [[('🔎 اکتشاف','explore')],[('⬅️ بازگشت','home')]]
-        return await say(q,text,kb(buttons))
+            if r['min_level']<=p['level']:
+                buttons.append([(f"🧭 {r['name']} — خطر {r['danger']}",'travel:'+r['code'])])
+        buttons += [[('📖 دنبال‌کردن سرنخ داستان','story')],[('⬅️ بازگشت','world')]]
+        return await say(q,f"در {w['name']} ایستاده‌ای. از میان مسیرهای شناخته‌شده می‌توانی راهی را انتخاب کنی؛ اما بعضی گذرگاه‌ها فقط با سرنخ NPCها یا رویدادهای محیطی آشکار می‌شوند.",kb(buttons))
     if d.startswith('travel:'):
         ok,r=await db.travel(uid,d.split(':',1)[1])
         if not ok: return await q.answer(r,show_alert=True)
-        return await say(q,f"🧭 به {r['name']} رسیدی.\n{r['description']}\nرتبه خطر: {r['danger']}",kb([[('🔎 اکتشاف','explore')],[('🗺️ نقشه','world')],[('⬅️ منو','home')]]))
-    if d=='explore':
-        w=await db.world(uid); event=random.choice(['🌿 چند گیاه دارویی پیدا کردی.','🐾 ردپای موجودی ناشناس دیدی.','🧭 مسیر فرعی تازه‌ای روی نقشه‌ات ثبت شد.','🪨 مقداری سنگ معدنی پیدا کردی.','🍃 منطقه آرام بود و چیز خاصی پیدا نکردی.'])
-        if 'گیاه' in event:
-            await db.add_item(uid,'herb','گیاه دارویی',1)
-            async with db.pool.acquire() as con:
-                await con.execute("UPDATE player_dynamic_quests SET progress=LEAST(progress+1,goal),status=CASE WHEN progress+1>=goal THEN 'completed' ELSE status END WHERE telegram_id=$1 AND objective='gather_herb' AND status='active' AND offer_date=CURRENT_DATE",uid)
         async with db.pool.acquire() as con:
-            await con.execute("UPDATE player_dynamic_quests SET progress=LEAST(progress+1,goal),status=CASE WHEN progress+1>=goal THEN 'completed' ELSE status END WHERE telegram_id=$1 AND objective='explore' AND status='active' AND offer_date=CURRENT_DATE",uid)
-        await db.event_progress(uid,'first_steps',1); await db.event_progress(uid,'deep_explorer',1)
-        return await say(q,f"🔎 اکتشاف در {w['name']}\n\n{event}",kb([[('🔎 دوباره','explore')],[('🗺️ نقشه','world')],[('⬅️ منو','home')]]))
+            await con.execute('INSERT INTO discoveries(telegram_id,region_code) VALUES($1,$2) ON CONFLICT DO NOTHING',uid,r['code'])
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) SELECT $1,COALESCE(chapter,0),$2 FROM story_progress WHERE telegram_id=$1",uid,'ورود به '+r['name'])
+        text=f"به {r['name']} رسیدی.\n{r['description']}\nخطر منطقه: {r['danger']}\n\nهوا، ردپاها و صداهای اطراف را بررسی کن؛ ممکن است چیزی توجهت را جلب کند."
+        return await say(q,text,kb([[('👁️ بررسی محیط','world:inspect')],[('🧭 جست‌وجوی مسیر فرعی','world:search')],[('🗣️ صحبت با ساکنان','npc')],[('📖 دفترچه داستان','story')],[('🗺️ نقشه','world')]]))
+    if d in ('world:inspect','world:search','explore'):
+        w=await db.world(uid)
+        if d=='world:inspect':
+            scenes=[('صدای برخورد فلز از پشت دیوار سنگی می‌آید.','ردّی از کارگاه متروکه پیدا کردی.'),('روی خاک نم‌خورده ردپاهایی باریک و تازه دیده می‌شود.','ردپاها به بوته‌زار می‌رسند.'),('باد از شکافی میان صخره‌ها عبور می‌کند و بوی گوگرد می‌آورد.','شکافی پنهان در صخره‌ها پیدا شد.'),('روی تنه درخت علامتی قدیمی حک شده است.','نماد متعلق به نگهبانان مسیرهای قدیمی است.')]
+            a,b=random.choice(scenes)
+            async with db.pool.acquire() as con: await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,COALESCE((SELECT chapter FROM story_progress WHERE telegram_id=$1),0),$2)',uid,b)
+            return await say(q,f"👁️ بررسی محیط — {w['name']}\n\n{a}\n\n{b}",kb([[('🔎 دنبال‌کردن نشانه','world:search')],[('📖 دفترچه','story')],[('⬅️ جهان','world')]]))
+        if d=='world:search':
+            async with db.pool.acquire() as con:
+                enc=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1',uid)
+                if enc: return await say(q,f"🐾 هنوز با {enc['creature_name']} درگیر هستی. HP: {enc['hp']}/{enc['max_hp']}",kb([[('⚔️ مقابله','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]))
+                species=random.choice([('mist_slime','اسلایم مه‌آلود',24),('whisper_wolf','گرگ نجوا',32),('ruin_beetle','سوسک ویرانه',38)])
+                await con.execute('INSERT INTO story_encounters(telegram_id,creature_code,creature_name,hp,max_hp,region_code) VALUES($1,$2,$3,$4,$4,$5)',uid,species[0],species[1],species[2],w['code'])
+            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\nHP: {species[2]}\n\nمی‌توانی مقابله کنی یا آرام عقب‌نشینی کنی. اگر آن را تضعیف کنی، شاید فرصت پیوند با آن به دست آید.",kb([[('⚔️ مقابله','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]))
+        return await say(q,'برای ماجراجویی، محیط را بررسی کن یا مسیر فرعی را جست‌وجو کن.',back('world'))
+    if d.startswith('story:encounter:'):
+        action=d.split(':')[2]
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                e=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1 FOR UPDATE',uid)
+                if not e: return await q.answer('موجودی در کمین نیست.',show_alert=True)
+                if action=='run':
+                    await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
+                    return await say(q,'از درگیری فاصله گرفتی. موجود در طبیعت ناپدید شد.',back('world'))
+                dmg=max(5,p['str_stat']+p['int_stat']//2+random.randint(2,7))
+                ehp=max(0,e['hp']-dmg); player_dmg=random.randint(2,7)
+                nhp=max(1,p['hp']-player_dmg)
+                await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,nhp)
+                if ehp==0:
+                    await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
+                    await con.execute('UPDATE players SET gold=gold+8 WHERE telegram_id=$1',uid)
+                    await grant_exp(con,uid,18)
+                    return await say(q,f"⚔️ {e['creature_name']} شکست خورد.\nآسیب تو: {dmg} | آسیب دریافتی: {player_dmg}\n+۱۸ تجربه و ۸ طلا",kb([[('🔎 جست‌وجوی دوباره','world:search')],[('🌍 جهان','world')]]))
+                await con.execute('UPDATE story_encounters SET hp=$2,weakened=($2<=GREATEST(8,max_hp/3)) WHERE telegram_id=$1',uid,ehp)
+                weakened=ehp<=max(8,e['max_hp']//3)
+        buttons=[[('⚔️ ادامه نبرد','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]
+        if weakened: buttons.insert(1,[('🐾 تلاش برای پیوند','story:encounter:tame')])
+        return await say(q,f"⚔️ ضربه وارد شد: {dmg}\n{e['creature_name']} — HP: {ehp}/{e['max_hp']}\nHP تو: {nhp}/{p['max_hp']}\n"+('موجود ضعیف شده؛ می‌توانی برای پیوند تلاش کنی.' if weakened else 'هنوز به اندازه کافی ضعیف نشده است.'),kb(buttons))
+    if d=='story:encounter:tame':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                e=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1 FOR UPDATE',uid)
+                if not e or not e['weakened']: return await q.answer('اول باید موجود را به اندازه کافی تضعیف کنی.',show_alert=True)
+                count=await con.fetchval('SELECT COUNT(*) FROM companions WHERE telegram_id=$1',uid)
+                if count>=5: return await q.answer('ظرفیت همراهانت پر است.',show_alert=True)
+                chance=min(85,45+p['luk']*2)
+                if random.randint(1,100)>chance:
+                    await con.execute('UPDATE story_encounters SET hp=GREATEST(1,hp-3) WHERE telegram_id=$1',uid)
+                    return await say(q,'پیوند برقرار نشد؛ موجود عقب کشید اما هنوز در نزدیکی توست. می‌توانی دوباره تلاش کنی یا نبرد را ادامه دهی.',kb([[('🐾 تلاش دوباره','story:encounter:tame')],[('⚔️ ادامه نبرد','story:encounter:attack')]]))
+                name=e['creature_name']; active=count==0
+                pet=await con.fetchrow("INSERT INTO companions(telegram_id,name,species,rank,level,bond,active) VALUES($1,$2,$2,'E',1,20,$3) RETURNING id",uid,name,active)
+                await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'tamed',$3)",pet['id'],uid,e['region_code'])
+                await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
+        return await say(q,f"🐾 پیوند برقرار شد! {name} به همراهانت پیوست.\nاین همراه را در طبیعت پیدا کردی و با تلاش خودت به دست آوردی.",kb([[('🐾 پرونده همراه','pet')],[('🌍 ادامه جهان','world')]]))
+    if d=='story':
+        async with db.pool.acquire() as con:
+            await con.execute('INSERT INTO story_progress(telegram_id,chapter,stage) VALUES($1,0,0) ON CONFLICT DO NOTHING',uid)
+            st=await con.fetchrow('SELECT chapter,stage FROM story_progress WHERE telegram_id=$1',uid)
+            entries=await con.fetch('SELECT entry FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 5',uid)
+        title='فصل اول: زمزمه‌های الدوریا'
+        lines=['هوای سرد صبح از لابه‌لای سقف‌های چوبی روستا می‌گذرد.','پیرمردی کنار چاه ایستاده و به مُهری ترک‌خورده خیره شده است.','او نام تو را نمی‌داند؛ اما انگار منتظر کسی بوده.','']
+        lines += [f"یادداشت: {x['entry']}" for x in entries]
+        return await say(q,title+'\n\n'+'\n'.join(lines),kb([[('🗣️ نزدیک‌شدن به پیرمرد','story:elder')],[('👁️ بررسی مُهر','story:seal')],[('🧭 اطراف روستا','world:inspect')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]))
+    if d=='story:journal':
+        async with db.pool.acquire() as con: rows=await con.fetch('SELECT chapter,entry,created_at FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 20',uid)
+        return await say(q,'📔 دفترچه ماجرا\n'+('\n'.join('• '+r['entry'] for r in rows) if rows else 'هنوز چیزی ثبت نشده است.'),back('story'))
+    if d in ('story:elder','story:seal'):
+        async with db.pool.acquire() as con:
+            await con.execute('INSERT INTO story_progress(telegram_id,chapter,stage) VALUES($1,0,0) ON CONFLICT DO NOTHING',uid)
+            st=await con.fetchrow('SELECT stage FROM story_progress WHERE telegram_id=$1 FOR UPDATE',uid)
+            if d=='story:elder':
+                await con.execute('UPDATE story_progress SET stage=GREATEST(stage,1),updated_at=NOW() WHERE telegram_id=$1',uid)
+                await con.execute("INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,'elder',2,'مهر شکسته') ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=story_npc_relationships.affinity+2,last_topic='مهر شکسته'",uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'پیرمرد از مُهر شکسته و صدای زیرزمین گفت.')",uid)
+                msg='پیرمرد نگاهش را از مُهر برمی‌دارد: «بالاخره رسیدی… نه، صبر کن. شاید اشتباه گرفته‌ام. دیشب از چاه صدای زنگ آمد. نگهبان‌ها می‌گویند راه زیرزمینی سال‌هاست بسته است. اگر دنبال پاسخ هستی، اول باید نشان مُهر را پیدا کنی.»\n\nمی‌توانی درباره چاه، نگهبان‌ها یا مُهر سؤال کنی؛ پاسخ‌ها با پیشرفت داستان باز می‌شوند.'
+            else:
+                await con.execute('UPDATE story_progress SET stage=GREATEST(stage,2),updated_at=NOW() WHERE telegram_id=$1',uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'مُهر شکسته را بررسی کردی؛ نقش سه شاخه روی آن دیده می‌شود.')",uid)
+                msg='روی مُهر سه شاخه حک شده؛ یکی به جنگل نجواها، دیگری به چاه روستا و سومی به ویرانه‌های قدیمی اشاره دارد. پشت آن نوشته‌ای کم‌رنگ دیده می‌شود: «وقتی سه صدا یکی شوند، راه باز می‌شود.»'
+        return await say(q,msg,kb([[('🗣️ پرسیدن درباره چاه','story:askwell')],[('🗣️ پرسیدن درباره جنگل','story:askforest')],[('🧭 رفتن به جنگل نجواها','story:forest')],[('📖 دفترچه','story:journal')],[('⬅️ داستان','story')]]))
+    if d in ('story:askwell','story:askforest'):
+        msg='پیرمرد آهسته می‌گوید: «چاه فقط یک چاه نیست. صدای آب از پایین نمی‌آید؛ انگار چیزی آن‌طرف سنگ‌ها نفس می‌کشد.»' if d.endswith('askwell') else 'پیرمرد می‌گوید: «در جنگل نجواها سه درخت خشک کنار هم هستند. زیر ریشه درخت میانی چیزی دفن شده؛ اما شب‌ها آنجا تنها نرو.»'
+        async with db.pool.acquire() as con:
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,$2)",uid,'سرنخ تازه از پیرمرد: '+('چاه' if d.endswith('askwell') else 'سه درخت خشک'))
+        return await say(q,msg,kb([[('📖 ادامه داستان','story')],[('🌍 جهان','world')]]))
+    if d=='story:forest':
+        async with db.pool.acquire() as con:
+            row=await con.fetchrow("SELECT code,name,description,danger,min_level FROM world_regions WHERE name ILIKE '%جنگل%' OR code ILIKE '%forest%' ORDER BY min_level LIMIT 1")
+        if not row: return await say(q,'مسیر جنگل در نقشه فعلی ثبت نشده؛ از اطلس و مسیرهای شناخته‌شده استفاده کن.',back('world'))
+        ok,r=await db.travel(uid,row['code'])
+        if not ok: return await q.answer(r,show_alert=True)
+        async with db.pool.acquire() as con: await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به جنگل نجواها رسیدی و رد سه درخت خشک را دنبال می‌کنی.')",uid)
+        return await say(q,'🌲 جنگل نجواها\nسه درخت خشک در میان مه دیده می‌شوند. خاک زیر درخت میانی تازه به‌هم خورده است. از دور صدای موجودی کوچک می‌آید.',kb([[('🪵 بررسی ریشه درخت میانی','story:roots')],[('🐾 دنبال‌کردن صدا','world:search')],[('🗣️ پرس‌وجو از محیط‌بان','npc:ranger')],[('📖 دفترچه','story:journal')]]))
+    if d=='story:roots':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                st=await con.fetchrow('SELECT stage FROM story_progress WHERE telegram_id=$1 FOR UPDATE',uid)
+                if not st or st['stage'] < 2:
+                    return await q.answer('هنوز سرنخ مُهر را از پیرمرد نگرفته‌ای.',show_alert=True)
+                owned=await con.fetchval("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='seal_fragment'",uid) or 0
+                if owned:
+                    return await say(q,'جعبه سنگی خالی است؛ تکه مُهر را قبلاً برداشته‌ای. صدای زنگ هنوز از زیرزمین می‌آید.',kb([[('🕳️ بررسی چاه روستا','story:well')],[('📖 دفترچه','story:journal')],[('🌍 جهان','world')]]))
+                await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'seal_fragment','تکه مُهر سه‌شاخه',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
+                await con.execute('UPDATE story_progress SET stage=GREATEST(stage,3),updated_at=NOW() WHERE telegram_id=$1',uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'تکه نخست مُهر سه‌شاخه را زیر ریشه درخت پیدا کردی.')",uid)
+        return await say(q,'زیر ریشه‌ها جعبه‌ای سنگی پیدا می‌کنی. داخل آن تکه‌ای از همان مُهر سه‌شاخه است. وقتی آن را لمس می‌کنی، صدای زنگی از زیر زمین پاسخ می‌دهد.\n\n[تکه مُهر سه‌شاخه به کوله‌پشتی اضافه شد.]',kb([[('🕳️ بررسی چاه روستا','story:well')],[('📖 دفترچه','story:journal')],[('🎒 کوله‌پشتی','bag')]]))
+    if d=='story:well':
+        async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            frag=await con.fetchval("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='seal_fragment'",uid) or 0
+        if stage<3 or frag<1:
+            return await say(q,'سنگ‌های دهانه چاه با همان نقش سه‌شاخه قفل شده‌اند. اول باید تکه مُهر را از جنگل پیدا کنی.',kb([[('🌲 جنگل نجواها','story:forest')],[('📖 داستان','story')]]))
+        return await say(q,'🕳️ چاه خاموش\nتکه مُهر را کنار شکاف سنگی می‌گذاری. از عمق چاه سه ضربه پاسخ می‌آید؛ سپس دریچه‌ای پنهان باز می‌شود. پشت آن پله‌هایی به تونل کریستالی می‌رسند. صدای موجودی بزرگ در تاریکی می‌پیچد.',kb([[('🔦 ورود به تونل کریستالی','story:tunnel')],[('🗣️ پرسیدن از پیرمرد','npc:elder')],[('📔 دفترچه','story:journal')]]))
+    if d=='story:tunnel':
+        async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1 FOR UPDATE',uid) or 0
+            if stage<4:
+                await con.execute('UPDATE story_progress SET stage=4,updated_at=NOW() WHERE telegram_id=$1',uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'ورودی تونل کریستالی را با تکه مُهر گشودی؛ صدای نگهبان در ژرفا شنیده می‌شود.')",uid)
+        return await say(q,'💎 تونل زیرزمینی کریستال\nنور آبی از دیواره‌ها می‌تابد. روی زمین ردّ پنجه و تکه‌های پوسته دیده می‌شود. راه مستقیم به تالار نگهبان می‌رسد؛ مسیر باریک سمت راست هم به لانه موجودات کوچک می‌رود. اینجا دیگر مسیر امن روستا نیست.',kb([[('🐾 بررسی ردّ پنجه‌ها','story:tracks')],[('⚔️ رفتن به تالار نگهبان','story:guardian')],[('↩️ بازگشت به چاه','story:well')],[('📔 دفترچه','story:journal')]]))
+    if d=='story:tracks':
+        async with db.pool.acquire() as con:
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'در تونل کریستالی ردّ یک اسلایم کوچک را دنبال کردی؛ موجود از تو نمی‌ترسد اما هنوز اعتماد ندارد.')",uid)
+        return await say(q,'ردّ پنجه‌ها به حفره‌ای گرم می‌رسد. یک اسلایم سبز کوچک پشت بلور پنهان شده؛ زخمی نیست و حالت دفاعی دارد. اگر با عجله نزدیک شوی فرار می‌کند. ابتدا آرام نزدیک شو یا خوراکی مناسب پیدا کن.',kb([[('🌿 نزدیک‌شدن آرام','story:slime_approach')],[('🎒 بررسی کوله‌پشتی','bag')],[('⬅️ تونل','story:tunnel')]]))
+    if d=='story:slime_approach':
+        async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            bond=await con.fetchval("SELECT 1 FROM companions WHERE telegram_id=$1 AND species='اسلایم سبز' LIMIT 1",uid)
+            if bond:
+                return await say(q,'اسلایم سبز همراه توست و از دیدنت آرام می‌شود.',kb([[('🐾 همراهان','pet')],[('💎 تونل','story:tunnel')]]))
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'اسلایم سبز را در حفره تونل دیدی؛ برای جلب اعتمادش باید خوراک ژله‌ای پیدا کنی.')",uid)
+        return await say(q,'اسلایم سبز سرش را از پشت بلور بیرون می‌آورد. چند لحظه نگاهت می‌کند و دوباره عقب می‌رود. از خودش دفاع نمی‌کند؛ فقط به چیزی شبیه خوراک ژله‌ای واکنش نشان می‌دهد. شاید کشاورز یا کیمیاگر بداند چه چیزی دوست دارد.',kb([[('🗣️ پرسیدن از کشاورز','npc:farmer')],[('🧪 پرسیدن از کیمیاگر','npc:alchemist')],[('💎 بازگشت به تونل','story:tunnel')]]))
+    if d=='story:gel':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                qty=await con.fetchval("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='crystal_gel' FOR UPDATE",uid) or 0
+                if qty:
+                    return await say(q,'مقداری ژله کریستالی در کوله‌پشتی داری؛ آن را به اسلایم بده.',kb([[('🍃 خوراندن ژله به اسلایم','story:slime_feed')],[('🎒 کوله‌پشتی','bag')]]))
+                await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'crystal_gel','ژله کریستالی',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'از دیواره نمناک تونل یک تکه ژله کریستالی جدا کردی؛ شاید خوراک اسلایم باشد.')",uid)
+        return await say(q,'از دیواره نمناک، ژله‌ای شفاف و آبی‌رنگ جدا می‌کنی. اسلایم سبز با دیدن آن از پشت بلور بیرون می‌آید؛ حالا می‌توانی آن را امتحان کنی.',kb([[('🍃 خوراندن ژله به اسلایم','story:slime_feed')],[('🎒 کوله‌پشتی','bag')]]))
+    if d=='story:slime_feed':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                qty=await con.fetchval("SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code='crystal_gel' FOR UPDATE",uid) or 0
+                existing=await con.fetchval("SELECT id FROM companions WHERE telegram_id=$1 AND species='اسلایم سبز' LIMIT 1",uid)
+                if existing: return await say(q,'اسلایم سبز از قبل در گروه همراهانت است.',kb([[('🐾 همراهان','pet')],[('💎 تونل','story:tunnel')]]))
+                if qty<1: return await q.answer('اول ژله کریستالی پیدا کن.',show_alert=True)
+                count=await con.fetchval('SELECT COUNT(*) FROM companions WHERE telegram_id=$1',uid)
+                if count>=5: return await q.answer('ظرفیت همراهانت پر است.',show_alert=True)
+                await con.execute("UPDATE inventory SET quantity=quantity-1 WHERE telegram_id=$1 AND item_code='crystal_gel'",uid)
+                pet=await con.fetchrow("INSERT INTO companions(telegram_id,name,species,rank,level,bond,active) VALUES($1,'اسلایم','اسلایم سبز','E',1,35,$2) RETURNING id",uid,count==0)
+                await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'befriended','Crystal Underground')",pet['id'],uid)
+                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'اسلایم سبز ژله کریستالی را پذیرفت و با تو پیوند بست؛ نخستین همراهت را در جهان پیدا کردی.')",uid)
+        return await say(q,'اسلایم ژله را بو می‌کند، آرام جلو می‌آید و روی دستت می‌نشیند. پیوند برقرار شد؛ نه با خرید و نه با احضار، بلکه با اعتمادسازی در جهان. 🐾',kb([[('🐾 کارت همراه','pet')],[('💎 ادامه تونل','story:tunnel')],[('📔 دفترچه داستان','story:journal')]]))
+    if d=='story:guardian':
+        async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            if stage<4: return await q.answer('هنوز راه تونل را باز نکرده‌ای.',show_alert=True)
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به تالار نگهبان رسیدی؛ نگهبان کریستالی از تو خواست دلیل ورودت را ثابت کنی.')",uid)
+        return await say(q,'🗿 تالار نگهبان\nپیکره‌ای از سنگ و بلور راه را می‌بندد. صدایش در دیوارها می‌پیچد: «تکه مُهر را داری، اما هنوز معنای سه شاخه را نمی‌دانی. پیش از عبور باید ثابت کنی که فقط برای غارت نیامده‌ای.»',kb([[('🗣️ پاسخ‌دادن درباره هدفم','story:guardian_answer')],[('🔍 بررسی کتیبه‌ها','story:inscription')],[('↩️ عقب‌نشینی','story:tunnel')]]))
+    if d=='story:inscription':
+        async with db.pool.acquire() as con:
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'کتیبه می‌گوید سه شاخه مُهر نماد حافظه، پیوند و اراده‌اند.')",uid)
+        return await say(q,'روی کتیبه نوشته شده: «حافظه راه را نشان می‌دهد؛ پیوند نگهش می‌دارد؛ اراده در را می‌گشاید.» نگهبان دیگر دشمن به نظر نمی‌رسد؛ منتظر پاسخ توست.',kb([[('🗣️ پاسخ‌دادن','story:guardian_answer')],[('📔 دفترچه','story:journal')]]))
+    if d=='story:guardian_answer':
+        async with db.pool.acquire() as con:
+            await con.execute('UPDATE story_progress SET stage=GREATEST(stage,5),updated_at=NOW() WHERE telegram_id=$1',uid)
+            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به نگهبان گفتی برای فهمیدن راز جهان آمده‌ای، نه تصاحب آن. نگهبان راه تالار بیرونی را گشود.')",uid)
+        return await say(q,'نگهبان چند لحظه خاموش می‌ماند. سپس زانو می‌زند و راه را باز می‌کند: «پس هنوز امیدی هست. این تنها نخستین دروازه بود، هوگن.» نامت را از کجا می‌داند؟ فصل نخست به پایان نزدیک شده، اما راز مُهر هنوز کامل نیست.',kb([[('📖 مرور ماجرا','story')],[('📔 دفترچه','story:journal')],[('🐾 همراهان','pet')],[('🌍 ادامه جهان','world')]]))
     if d=='quests':
         async with db.pool.acquire() as con:
             rows=await con.fetch('SELECT q.*,pq.progress,pq.completed FROM quests q LEFT JOIN player_quests pq ON pq.quest_code=q.code AND pq.telegram_id=$1 ORDER BY q.code',uid)
@@ -492,7 +765,9 @@ async def on_cb(u,c):
         for r in rows:
             lines.append(f"{r['name']} — {r['description']}\nپیشرفت: {r['progress'] or 0}/{r['goal']} | پاداش: {r['reward_gold']} طلا")
             if r['progress'] is None: buttons.append([(f"➕ پذیرش: {r['name']}",'accept:'+r['code'])])
-        buttons.append([('⬅️ بازگشت','home')]); return await say(q,'\n\n'.join(lines),kb(buttons))
+        buttons.append([('⬅️ بازگشت','home')]); path=make_info_card('دفتر مأموریت‌ها',lines[1:] or ['هنوز مأموریتی ثبت نشده است.'],'QUEST LOG')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='📜 پرونده مأموریت‌ها',reply_markup=kb(buttons))
+        return await q.answer()
     if d.startswith('accept:'):
         code=d.split(':',1)[1]
         async with db.pool.acquire() as con: await con.execute('INSERT INTO player_quests(telegram_id,quest_code) VALUES($1,$2) ON CONFLICT DO NOTHING',uid,code)
@@ -516,13 +791,20 @@ async def on_cb(u,c):
             async with db.pool.acquire() as con: await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,hp)
             msg=f'⚔️ نبرد تمام شد؛ موجود فرار کرد.\nHP باقی‌مانده: {hp}'
         return await say(q,msg,kb([[('⚔️ نبرد دوباره','fight')],[('📊 وضعیت','status')],[('⬅️ منو','home')]]))
-    if d=='pet_manage': return await say(q,'مدیریت همراهان:\n/petlist — فهرست\n/petcapture — اهلی‌سازی (۵۰ طلا)\n/petname ID نام — تغییر نام\n/petactive ID — فعال‌سازی',back('pet'))
+    if d=='pet_manage':
+        path=make_info_card('مدیریت همراهان',['همراه جدید را فقط با پیدا کردن و پیوند در جهان به دست می‌آوری.','/petlist — مشاهده همراهان','/petname شناسه نام — تغییر نام','/petactive شناسه — فعال‌سازی همراه'],'COMPANION MANAGEMENT')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🐾 مدیریت همراهان',reply_markup=back('pet'))
+        return await q.answer()
     if d=='pet':
         async with db.pool.acquire() as con: pets=await con.fetch('SELECT * FROM companions WHERE telegram_id=$1 ORDER BY id',uid)
         if not pets:
-            async with db.pool.acquire() as con: await con.execute("INSERT INTO companions(telegram_id,name,species) VALUES($1,'اسلایم سبز','اسلایم')",uid)
-            return await say(q,'🐾 یک اسلایم سبز به گروهت پیوست!\nرتبه E | سطح ۱',back())
-        return await say(q,'🐾 همراهان:\n'+'\n'.join(f"{x['name']} — {x['species']} | رتبه {x['rank']} | سطح {x['level']} | صمیمیت {x['bond']}" for x in pets),kb([[('🏋️ تمرین همراه (۲۰ طلا)','pet:train')],[('✨ تکامل همراه','pet:evolve')],[('📋 مدیریت همراهان','pet_manage')],[('⬅️ منو','home')]]))
+            path=make_info_card('پیوند همراهان', ['در حال حاضر هیچ موجودی همراه تو نیست.','برای پیدا کردن همراه باید در زیست‌بوم‌های جهان با موجودات روبه‌رو شوی.','پس از رویارویی و تضعیف موجود، امکان تلاش برای اهلی‌سازی فراهم می‌شود.'],'COMPANION BOND')
+            with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🐾 همراه رایگان نیست؛ باید در جهان پیدایش کنی.',reply_markup=kb([[('🧭 بازگشت به جهان','world')],[('⬅️ منو','home')]]))
+            return await q.answer()
+        lines=[f"{x['name']} — {x['species']} | رتبه {x['rank']} | سطح {x['level']} | صمیمیت {x['bond']}" for x in pets]
+        path=make_info_card('همراهان تو',lines,'COMPANION ARCHIVE')
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🐾 پرونده همراهان',reply_markup=kb([[('🏋️ تمرین همراه (۲۰ طلا)','pet:train')],[('✨ تکامل همراه','pet:evolve')],[('📋 مدیریت همراهان','pet_manage')],[('⬅️ منو','home')]]))
+        return await q.answer()
     if d=='market':
         return await say(q,'🏪 بازار\nفعلاً بازارچه NPC فعال است:\n🧪 معجون کوچک — ۲۰ طلا\n🌿 گیاه دارویی — ۱۰ طلا',kb([[('خرید معجون (۲۰ طلا)','buy:potion')],[('خرید گیاه (۱۰ طلا)','buy:herb')],[('⬅️ بازگشت','home')]]))
     if d.startswith('buy:'):
@@ -660,7 +942,10 @@ async def on_cb(u,c):
         buttons=[]
         for it in inv: buttons.append([(f"تجهیز {it['item_name']}",f"equip:{it['item_code']}")])
         buttons.append([('⬅️ منو','home')])
-        return await say(q,'\n'.join(lines)+'\n\nوسایل قابل تجهیز:',kb(buttons))
+        path=make_info_card('تجهیزات ماجراجو',lines+['وسایل قابل تجهیز:'],'EQUIPMENT / LOADOUT')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🛡️ تجهیزات و جایگاه‌های فعال',reply_markup=kb(buttons))
+        return
     if d.startswith('equip:'):
         code=d.split(':',1)[1]; gear={'starter_gear':('armor','لباس مبتدی',2),'iron_sword':('weapon','شمشیر آهنی',4),'hunter_bow':('weapon','کمان شکارچی',4),'mage_staff':('weapon','عصای جادو',4)}
         if code not in gear: return await q.answer('وسیله نامعتبر است.',show_alert=True)
@@ -690,7 +975,10 @@ async def on_cb(u,c):
         buttons=[[('شروع کار: '+n,'job:'+code)] for code,n in jobs]
         async with db.pool.acquire() as con: rows=await con.fetch('SELECT job_name,level,xp FROM player_jobs WHERE telegram_id=$1',uid)
         text='🧑‍🌾 مشاغل\n'+('\n'.join(f"{r['job_name']} — سطح {r['level']} | XP {r['xp']}" for r in rows) if rows else 'هنوز شغلی انتخاب نکردی.')
-        buttons.append([('⬅️ منو','home')]); return await say(q,text,kb(buttons))
+        buttons.append([('⬅️ منو','home')]); path=make_info_card('دفتر مشاغل',text.split('\n')[1:],'PROFESSION / WORK RECORD')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🧑‍🌾 شغل‌ها و فعالیت‌های تو',reply_markup=kb(buttons))
+        return
     if d.startswith('job:'):
         code=d.split(':',1)[1]; names={'gatherer':'گیاه‌چین','miner':'معدن‌کار','hunter':'شکارچی'}
         if code not in names: return await q.answer('شغل نامعتبر است.',show_alert=True)
@@ -705,7 +993,10 @@ async def on_cb(u,c):
         async with db.pool.acquire() as con:
             h=await con.fetchrow('SELECT * FROM player_houses WHERE telegram_id=$1',uid)
             if not h: await con.execute('INSERT INTO player_houses(telegram_id) VALUES($1)',uid); h={'house_level':1,'farm_level':0}
-        return await say(q,f"🏡 خانه شخصی\nسطح خانه: {h['house_level']}\nسطح مزرعه: {h['farm_level']}",kb([[('ارتقای خانه (۱۰۰ طلا)','house:upgrade')],[('کاشت گیاه (۱۰ طلا)','house:farm')],[('⬅️ منو','home')]]))
+        path=make_info_card('خانه و مزرعه',[f"سطح خانه: {h['house_level']}",f"سطح مزرعه: {h['farm_level']}",'خانه محل استراحت و توسعه دارایی‌های شخصی توست.'],'HOMESTEAD / FARM')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🏡 املاک و مزرعه شخصی',reply_markup=kb([[('ارتقای خانه (۱۰۰ طلا)','house:upgrade')],[('کاشت گیاه (۱۰ طلا)','house:farm')],[('⬅️ منو','home')]]))
+        return
     if d=='house:upgrade':
         async with db.pool.acquire() as con:
             async with con.transaction():
@@ -726,7 +1017,11 @@ async def on_cb(u,c):
         async with db.pool.acquire() as con:
             await con.execute("INSERT INTO player_achievements(telegram_id,code) SELECT $1,'first_login' WHERE NOT EXISTS(SELECT 1 FROM player_achievements WHERE telegram_id=$1 AND code='first_login')",uid)
             rows=await con.fetch('SELECT code,unlocked_at FROM player_achievements WHERE telegram_id=$1 ORDER BY unlocked_at',uid)
-        return await say(q,'🏆 دستاوردهای بازشده:\n'+'\n'.join('• '+({'first_login':'اولین قدم','explorer':'جهان‌گرد','dungeon_clear':'سیاه‌چال‌پیما'}.get(r['code'],r['code'])) for r in rows),back())
+        lines=['• '+({'first_login':'اولین قدم','explorer':'جهان‌گرد','dungeon_clear':'سیاه‌چال‌پیما'}.get(r['code'],r['code'])) for r in rows] or ['هنوز دستاوردی باز نشده است.','با پیشرفت در داستان، اکتشاف و نبرد دستاوردهای تازه می‌گیری.']
+        path=make_info_card('تالار دستاوردها',lines,'ACHIEVEMENTS / RECORDS')
+        await q.answer()
+        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🏆 افتخارات ثبت‌شده',reply_markup=back())
+        return
     if d=='daily':
         async with db.pool.acquire() as con:
             async with con.transaction():
@@ -905,25 +1200,7 @@ async def asknpc_command(update, context):
     await talknpc_command(update,context)
 
 async def petcapture_command(update, context):
-    uid=update.effective_user.id
-    async with db.pool.acquire() as con:
-        async with con.transaction():
-            p=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
-            if not p: return await update.message.reply_text('ابتدا /start را اجرا کن.')
-            count=await con.fetchval('SELECT COUNT(*) FROM companions WHERE telegram_id=$1',uid)
-            if count>=5: return await update.message.reply_text('حداکثر ۵ همراه می‌توانی داشته باشی.')
-            if p['gold']<50: return await update.message.reply_text('برای ابزار اهلی‌سازی به ۵۰ طلا نیاز داری.')
-            await con.execute('UPDATE players SET gold=gold-50 WHERE telegram_id=$1',uid)
-            world=await con.fetchrow("SELECT r.name,r.danger FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
-            chance={'E':75,'D':65,'C':55,'B':45,'A':35,'S':25,'SS':18,'EX':10}.get(world['danger'] if world else 'E',50)
-            success=random.randint(1,100)<=chance
-            if success:
-                species=random.choice([('اسلایم','اسلایم'),('گرگ خاکستری','گرگ'),('روباه مهتابی','روباه')])
-                active=count==0; name=species[0]
-                pet=await con.fetchrow("INSERT INTO companions(telegram_id,name,species,rank,level,bond,active) VALUES($1,$2,$3,'E',1,15,$4) RETURNING id",uid,name,species[1],active)
-                await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'tamed',$3)",pet['id'],uid,world['name'] if world else '')
-    if success: return await update.message.reply_text(f"🐾 موفق شدی {name} را اهلی کنی!\nمنطقه: {world['name'] if world else 'نامشخص'}\nرتبه E | صمیمیت ۱۵\n"+('این همراه فعال شد.' if active else 'برای فعال‌کردنش از /petactive ID استفاده کن.'))
-    return await update.message.reply_text('موجود فرار کرد؛ ۵۰ طلا برای ابزار اهلی‌سازی مصرف شد.')
+    await update.message.reply_text('🐾 همراه را نمی‌توان با پرداخت طلا خرید یا فوراً احضار کرد. باید در جهان با یک موجود روبه‌رو شوی، آن را در نبرد تضعیف کنی و سپس برای پیوند تلاش کنی. از منوی جهان مسیر فرعی را جست‌وجو کن.')
 
 async def petname_command(update, context):
     args=context.args
@@ -1105,15 +1382,37 @@ async def allocate_command(update, context):
             await con.execute(f'UPDATE players SET {col}={col}+$2 WHERE telegram_id=$1',uid,amount)
     await update.message.reply_text(f'✅ {amount} امتیاز به {col} اضافه شد.')
 
-async def map_command(update, context):
-    p=await db.player(update.effective_user.id)
-    if not p or not p['character_name']: return await update.message.reply_text('ابتدا /start را بزن و شخصیت بساز.')
+async def send_world_map(target, uid):
+    # Render one shared atlas for /map and the in-game atlas button.
     async with db.pool.acquire() as con:
-        rows=await con.fetch('SELECT continent,COUNT(*) AS total FROM world_regions GROUP BY continent')
-        discovered=await con.fetch('SELECT r.continent,COUNT(*) AS total FROM discoveries d JOIN world_regions r ON r.code=d.region_code WHERE d.telegram_id=$1 GROUP BY r.continent',update.effective_user.id)
-    counts={r['continent']:r['total'] for r in rows}; own={r['continent']:r['total'] for r in discovered}
-    path=make_world_map(counts,own)
-    with open(path,'rb') as photo: await update.message.reply_photo(photo=photo,caption='🗺️ اطلس تصویری هشت قاره INFINITE WORLD\nمناطق ثبت‌شده و وضعیت دسترسی هر قاره نمایش داده شده‌اند.')
+        rows = await con.fetch('SELECT continent,COUNT(*) AS total FROM world_regions GROUP BY continent')
+        discovered = await con.fetch('SELECT r.continent,COUNT(*) AS total FROM discoveries d JOIN world_regions r ON r.code=d.region_code WHERE d.telegram_id=$1 GROUP BY r.continent', uid)
+        ai_rows = await con.fetch('SELECT continent_code,COUNT(*) AS total FROM living_locations GROUP BY continent_code')
+        ai_discovered = await con.fetch('SELECT l.continent_code,COUNT(*) AS total FROM living_player_discoveries d JOIN living_locations l ON l.code=d.location_code WHERE d.telegram_id=$1 GROUP BY l.continent_code', uid)
+    counts = {r['continent']: int(r['total']) for r in rows}
+    own = {r['continent']: int(r['total']) for r in discovered}
+    aliases = {'drakmor':'آتش‌فام','abyssal':'ژرفا','sylvaris':'سبزینه','nocturne':'شفق','celestia':'آسمان','frozen_wastes':'یخ‌سپید','the_void':'تاج اژدها'}
+    for row in ai_rows:
+        fa = aliases.get(row['continent_code'])
+        if fa:
+            counts[fa] = counts.get(fa, 0) + int(row['total'])
+    for row in ai_discovered:
+        fa = aliases.get(row['continent_code'])
+        if fa:
+            own[fa] = own.get(fa, 0) + int(row['total'])
+    path = make_world_map(counts, own)
+    caption = ('🗺️ اطلس تصویری INFINITE WORLD\n'
+               'سبز: برای این قاره محتوا ثبت شده است.\n'
+               'تعداد مناطق شامل مناطق پایه و مکان‌های تولیدشده با Gemini است.\n'
+               'برای سفر، از منوی جهان مسیرهای قابل‌دسترسی را انتخاب کن.')
+    with open(path, 'rb') as photo:
+        await target.reply_photo(photo=photo, caption=caption)
+
+async def map_command(update, context):
+    player = await db.player(update.effective_user.id)
+    if not player or not player['character_name']:
+        return await update.message.reply_text('ابتدا /start را بزن و شخصیت بساز.')
+    await send_world_map(update.message, update.effective_user.id)
 
 async def quests_command(update, context):
     uid = update.effective_user.id
@@ -1186,10 +1485,12 @@ async def talknpc_command(update, context):
         hist=await con.fetch("SELECT speaker,message FROM npc_chat_history WHERE telegram_id=$1 AND npc_code=$2 ORDER BY id DESC LIMIT 6",uid,code)
     reply=await npc_reply(code,p['character_name'],world,list(reversed(hist)),message)
     if not reply: return await update.message.reply_text('⚠️ Gemini پاسخ نداد یا کلید API تنظیم نیست. GEMINI_API_KEY و GEMINI_MODEL را بررسی کن.')
+    context.user_data['talking_npc']=code
     async with db.pool.acquire() as con:
         await con.execute('INSERT INTO npc_chat_history(telegram_id,npc_code,speaker,message) VALUES($1,$2,$3,$4),($1,$2,$5,$6)',uid,code,'player',message,'npc',reply)
         await con.execute('INSERT INTO npc_dialogue_log(telegram_id,npc_code,topic) VALUES($1,$2,$3)',uid,code,'AI chat')
-    await update.message.reply_text(f'🗨️ {NPCS[code][0]}:\n{reply}')
+        await con.execute("INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,$2,1,$3) ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=story_npc_relationships.affinity+1,last_topic=$3",uid,code,message[:100])
+    await update.message.reply_text(f'🗨️ {NPCS[code][0]}:\n{reply}',reply_markup=kb([[('ادامه گفتگو','npc:'+code)],[('⏹ پایان گفتگو','endtalk')]]))
 
 async def npc_buy_command(update, context):
     if len(context.args)!=2: return await update.message.reply_text('روش: /npcbuy herb 3')
@@ -1514,8 +1815,82 @@ async def prices_command(update, context):
 async def worldevents_command(update, context):
     await update.message.reply_text(await active_events(db.pool))
 
+
+async def livingworld_command(update, context):
+    uid=update.effective_user.id
+    p=await db.player(uid)
+    if not p or not p.get('character_name'):
+        return await update.message.reply_text('ابتدا شخصیتت را با /start بساز.')
+    if not context.args:
+        rows=await continent_status(db.pool)
+        lines=['🌌 موتور جهان زنده — محتوای پایدار Gemini','برای ساخت محتوای تازه: /livingworld drakmor','']
+        lines += [f"{fa} ({en}) — {count} مکان ساخته‌شده" for code,en,fa,count in rows]
+        lines += ['', 'قاره‌ها: drakmor, abyssal, sylvaris, nocturne, celestia, frozen_wastes, the_void']
+        lines += ['هر بار یک مکان تازه همراه دو NPC ساخته و در PostgreSQL ذخیره می‌شود.']
+        return await update.message.reply_text('\n'.join(lines))
+    code=context.args[0].lower().strip()
+    if code not in CONTINENTS:
+        return await update.message.reply_text('کد قاره معتبر نیست. از /livingworld برای دیدن فهرست استفاده کن.')
+    await update.message.reply_text('✨ Gemini در حال طراحی یک مکان تازه، دو NPC و سرنخ داستانی است...')
+    result,error=await generate_continent(db.pool,code,p['level'])
+    if error: return await update.message.reply_text(error)
+    text=(f"🌍 مکان تازه در {result['continent']}\n\n🏞️ {result['name']}\n{result['description']}\n\n⚠️ خطر: {result['danger']} | حداقل سطح: {result['min_level']}\n\n🧩 سرنخ: {result['hook']}\n\n🧑‍🤝‍🧑 ساکنان: "+'، '.join(x['name'] for x in result['npcs'])+f"\n\nشناسه مکان: {result['code']}\nبرای کشف و ثبت مکان: /worlddiscover {result['code']}")
+    await update.message.reply_text(text)
+
+async def worlddiscover_command(update, context):
+    if not context.args: return await update.message.reply_text('روش: /worlddiscover شناسه_مکان')
+    p=await db.player(update.effective_user.id)
+    if not p: return await update.message.reply_text('ابتدا /start را بزن.')
+    result,error=await discover_location(db.pool,update.effective_user.id,context.args[0],p['level'])
+    if error: return await update.message.reply_text(error)
+    loc=result['location']; names='، '.join(x['name'] for x in result['npcs']) or 'فعلاً کسی دیده نمی‌شود'
+    await update.message.reply_text(f"🧭 مکان کشف شد: {loc['name']}\n{loc['description']}\n\nساکنان: {names}\nبرای دیدن ساکنان کشف‌شده: /worldnpcs")
+
+async def worldnpcs_command(update, context):
+    rows=await npc_list_for_player(db.pool,update.effective_user.id)
+    if not rows: return await update.message.reply_text('هنوز NPC پویایی کشف نکرده‌ای. ابتدا یک مکان بساز و کشف کن.')
+    lines=['🗣️ NPCهای کشف‌شده:']
+    lines += [f"• {r['name']} — {r['role']} | {r['location_name']}\n  گفتگو: /worldtalk {r['code']} سلام" for r in rows]
+    await update.message.reply_text('\n'.join(lines))
+
+async def worldtalk_command(update, context):
+    if len(context.args)<2: return await update.message.reply_text('روش: /worldtalk شناسه_NPC متن پیام')
+    p=await db.player(update.effective_user.id)
+    if not p: return await update.message.reply_text('ابتدا /start را بزن.')
+    code=context.args[0]; message=' '.join(context.args[1:])
+    await update.message.reply_text('💬 در حال پاسخ‌گویی...')
+    reply,error=await npc_chat(db.pool,update.effective_user.id,code,p['character_name'],message)
+    await update.message.reply_text(error or reply)
+
+async def free_text_handler(update, context):
+    uid=update.effective_user.id; message=(update.message.text or '').strip()
+    if not message or message.startswith('/'): return
+    code=context.user_data.get('talking_npc')
+    if not code: return
+    p=await db.player(uid)
+    if not p or not p.get('character_name'): return
+    async with db.pool.acquire() as con:
+        world=await con.fetchval('SELECT r.name FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1',uid) or 'نامشخص'
+        hist=await con.fetch("SELECT speaker,message FROM npc_chat_history WHERE telegram_id=$1 AND npc_code=$2 ORDER BY id DESC LIMIT 8",uid,code)
+        rel=await con.fetchval('SELECT affinity FROM story_npc_relationships WHERE telegram_id=$1 AND npc_code=$2',uid,code) or 0
+    prompt=f"بازیکن {p['character_name']} در {world} است. NPC={code}. رابطه={rel}. به حرف بازیکن طبیعی، شخصیت‌محور و در چارچوب جهان فانتزی پاسخ بده. اگر درباره چیزی که نمی‌دانی سؤال شد، ادعای قطعی نساز. متن بازیکن: {message}"
+    reply=await npc_reply(code,p['character_name'],world,list(reversed(hist)),prompt)
+    if not reply: reply='NPC لحظه‌ای سکوت می‌کند و به اطراف نگاه می‌کند. کمی بعد دوباره امتحان کن.'
+    async with db.pool.acquire() as con:
+        await con.execute('INSERT INTO npc_chat_history(telegram_id,npc_code,speaker,message) VALUES($1,$2,$3,$4),($1,$2,$5,$6)',uid,code,'player',message,'npc',reply)
+        await con.execute("INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,$2,1,$3) ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=story_npc_relationships.affinity+1,last_topic=$3",uid,code,message[:100])
+    await update.message.reply_text(reply,reply_markup=kb([[('ادامه گفتگو','npc:'+code)],[('📖 دفترچه داستان','story')],[('خروج از گفتگو','endtalk')]]))
+
+async def endtalk_callback(update, context):
+    q=update.callback_query; context.user_data.pop('talking_npc',None)
+    await say(q,'گفتگو پایان یافت. ساکنان جهان ممکن است حرف‌ها و رفتار قبلی تو را به خاطر داشته باشند.',kb([[('🗨️ ساکنان','npc')],[('⬅️ منو','home')]]))
+
+async def endtalk_command(update, context):
+    context.user_data.pop('talking_npc', None)
+    await update.message.reply_text('گفتگو پایان یافت. برای صحبت دوباره از بخش ساکنان جهان یک NPC انتخاب کن.', reply_markup=kb([[('🗨️ ساکنان جهان','npc')],[('⬅️ منو','home')]]))
+
 async def post_init(app):
-    await db.connect(); await db.initialize(); await initialize_v16(db.pool); await initialize_v17(db.pool); await initialize_v18(db.pool); await initialize_v21(db.pool); log.info('Database initialized (V21 phase-specific boss abilities)')
+    await db.connect(); await db.initialize(); await initialize_v16(db.pool); await initialize_v17(db.pool); await initialize_v18(db.pool); await initialize_v21(db.pool); await initialize_v22(db.pool); await initialize_v28(db.pool); await initialize_v29(db.pool); await initialize_living_world(db.pool); log.info('Database initialized (V21 phase-specific boss abilities)')
     app.bot_data['npc_worker']=asyncio.create_task(npc_group_worker(app))
     app.bot_data['npc_autonomy_worker']=asyncio.create_task(npc_autonomy_worker(app, db))
     app.bot_data['world_content_worker']=asyncio.create_task(event_worker(db.pool))
@@ -1530,6 +1905,6 @@ async def post_shutdown(app):
 def run():
     if not BOT_TOKEN: raise RuntimeError('BOT_TOKEN در متغیرهای Railway تنظیم نشده است.')
     app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('hunt',hunt_command)); app.add_handler(CommandHandler('bestiary',bestiary_command)); app.add_handler(CommandHandler('contract',contract_command)); app.add_handler(CommandHandler('contract_accept',contract_accept_command)); app.add_handler(CommandHandler('contract_claim',contract_claim_command)); app.add_handler(CommandHandler('eventjoin',eventjoin_command)); app.add_handler(CommandHandler('eventstatus',eventstatus_command)); app.add_handler(CommandHandler('eventclaim',eventclaim_command)); app.add_handler(CommandHandler('eventattack',eventattack_command)); app.add_handler(CommandHandler('craft',craft_v18_command)); app.add_handler(CommandHandler('prices',prices_command)); app.add_handler(CommandHandler('worldevents',worldevents_command)); app.add_handler(CommandHandler('petcapture',petcapture_command)); app.add_handler(CommandHandler('petname',petname_command)); app.add_handler(CommandHandler('petactive',petactive_command)); app.add_handler(CommandHandler('petlist',petlist_command)); app.add_handler(CommandHandler('partycreate',partycreate_command)); app.add_handler(CommandHandler('allocate',allocate_command)); app.add_handler(CommandHandler('partyjoin',partyjoin_command)); app.add_handler(CommandHandler('partystart',partystart_command)); app.add_handler(CommandHandler('partystatus',party_status_command)); app.add_handler(CommandHandler('partyattack',partyattack_command)); app.add_handler(CommandHandler('partyguard',partyguard_command)); app.add_handler(CommandHandler('partyheal',partyheal_command)); app.add_handler(CommandHandler('map',map_command)); app.add_handler(CommandHandler('travel',travel_command)); app.add_handler(CommandHandler('where',where_command)); app.add_handler(CommandHandler('npcs',npcsim_command)); app.add_handler(CommandHandler('quests',quests_command)); app.add_handler(CommandHandler('questaccept',quest_accept_command)); app.add_handler(CommandHandler('questclaim',quest_claim_command)); app.add_handler(CommandHandler('card',card_command)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_action_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CommandHandler('talknpc',talknpc_command)); app.add_handler(CommandHandler('npcbuy',npc_buy_command)); app.add_handler(CommandHandler('alliance',alliance_command)); app.add_handler(CommandHandler('territory',territory_command)); app.add_handler(CommandHandler('npcgroup',npcgroup_command)); app.add_handler(CommandHandler('npcstatus',npcstatus_command)); app.add_handler(CommandHandler('events',events_command)); app.add_handler(CommandHandler('eventcreate',eventcreate_command)); app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(CommandHandler('livingworld',livingworld_command)); app.add_handler(CommandHandler('worlddiscover',worlddiscover_command)); app.add_handler(CommandHandler('worldnpcs',worldnpcs_command)); app.add_handler(CommandHandler('worldtalk',worldtalk_command)); app.add_handler(CommandHandler('endtalk',endtalk_command)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler)); app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('hunt',hunt_command)); app.add_handler(CommandHandler('bestiary',bestiary_command)); app.add_handler(CommandHandler('contract',contract_command)); app.add_handler(CommandHandler('contract_accept',contract_accept_command)); app.add_handler(CommandHandler('contract_claim',contract_claim_command)); app.add_handler(CommandHandler('eventjoin',eventjoin_command)); app.add_handler(CommandHandler('eventstatus',eventstatus_command)); app.add_handler(CommandHandler('eventclaim',eventclaim_command)); app.add_handler(CommandHandler('eventattack',eventattack_command)); app.add_handler(CommandHandler('craft',craft_v18_command)); app.add_handler(CommandHandler('prices',prices_command)); app.add_handler(CommandHandler('worldevents',worldevents_command)); app.add_handler(CommandHandler('petcapture',petcapture_command)); app.add_handler(CommandHandler('petname',petname_command)); app.add_handler(CommandHandler('petactive',petactive_command)); app.add_handler(CommandHandler('petlist',petlist_command)); app.add_handler(CommandHandler('partycreate',partycreate_command)); app.add_handler(CommandHandler('allocate',allocate_command)); app.add_handler(CommandHandler('partyjoin',partyjoin_command)); app.add_handler(CommandHandler('partystart',partystart_command)); app.add_handler(CommandHandler('partystatus',party_status_command)); app.add_handler(CommandHandler('partyattack',partyattack_command)); app.add_handler(CommandHandler('partyguard',partyguard_command)); app.add_handler(CommandHandler('partyheal',partyheal_command)); app.add_handler(CommandHandler('map',map_command)); app.add_handler(CommandHandler('travel',travel_command)); app.add_handler(CommandHandler('where',where_command)); app.add_handler(CommandHandler('npcs',npcsim_command)); app.add_handler(CommandHandler('quests',quests_command)); app.add_handler(CommandHandler('questaccept',quest_accept_command)); app.add_handler(CommandHandler('questclaim',quest_claim_command)); app.add_handler(CommandHandler('card',card_command)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_action_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CommandHandler('talknpc',talknpc_command)); app.add_handler(CommandHandler('npcbuy',npc_buy_command)); app.add_handler(CommandHandler('alliance',alliance_command)); app.add_handler(CommandHandler('territory',territory_command)); app.add_handler(CommandHandler('npcgroup',npcgroup_command)); app.add_handler(CommandHandler('npcstatus',npcstatus_command)); app.add_handler(CommandHandler('events',events_command)); app.add_handler(CommandHandler('eventcreate',eventcreate_command)); app.add_handler(CallbackQueryHandler(on_cb))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 if __name__=='__main__': run()

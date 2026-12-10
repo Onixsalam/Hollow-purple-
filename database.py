@@ -314,6 +314,25 @@ class Database:
             await c.execute("UPDATE world_regions SET continent='اژدها' WHERE continent IN ('اژدها','آغاز')")
             qs=[('first_steps','گام‌های نخست','سه بار در جهان اکتشاف کن.',3,60,40),('forest_patrol','گشت جنگل','دو موجود را در نبرد شکست بده.',2,100,80),('deep_explorer','جهان‌گرد','سه منطقه متفاوت کشف کن.',3,150,100)]
             for q in qs: await c.execute('INSERT INTO quests VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING',*q)
+            await c.execute("""
+            CREATE TABLE IF NOT EXISTS story_progress(
+              telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
+              chapter INT NOT NULL DEFAULT 0, stage INT NOT NULL DEFAULT 0,
+              flags JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE TABLE IF NOT EXISTS story_encounters(
+              telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
+              creature_code TEXT NOT NULL, creature_name TEXT NOT NULL, hp INT NOT NULL,
+              max_hp INT NOT NULL, region_code TEXT NOT NULL, weakened BOOLEAN NOT NULL DEFAULT FALSE,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE TABLE IF NOT EXISTS story_npc_relationships(
+              telegram_id BIGINT NOT NULL REFERENCES players(telegram_id) ON DELETE CASCADE,
+              npc_code TEXT NOT NULL, affinity INT NOT NULL DEFAULT 0, last_topic TEXT NOT NULL DEFAULT '',
+              PRIMARY KEY(telegram_id,npc_code));
+            CREATE TABLE IF NOT EXISTS story_journal(
+              id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL REFERENCES players(telegram_id) ON DELETE CASCADE,
+              chapter INT NOT NULL, entry TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE INDEX IF NOT EXISTS idx_story_journal_user ON story_journal(telegram_id,id DESC);
+            """)
     async def ensure_player(self, uid, username, first):
         async with self.pool.acquire() as c:
             await c.execute('INSERT INTO players(telegram_id,username,first_name) VALUES($1,$2,$3) ON CONFLICT(telegram_id) DO UPDATE SET username=$2,first_name=$3,updated_at=NOW()',uid,username,first)
