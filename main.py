@@ -1,5 +1,6 @@
 import logging, random, datetime, asyncio
-from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as K
+from pathlib import Path
+from telegram import Update, InputMediaPhoto, InlineKeyboardButton as B, InlineKeyboardMarkup as K
 from telegram.ext import Application,CommandHandler,CallbackQueryHandler,ContextTypes,MessageHandler,filters
 from config import BOT_TOKEN,OWNER_ID
 from database import Database
@@ -7,7 +8,6 @@ from world_systems_v9 import CONTINENTS, daily_offers, format_card
 from ai_world import NPCS, npc_reply, gemini_text
 from ai_living_world import CONTINENTS, initialize as initialize_living_world, generate_continent, continent_status, discover_location, player_locations, npc_chat, npc_list_for_player
 from card_renderer import make_character_card, make_info_card
-from pet_renderer import make_pet_training_card
 from map_renderer import make_world_map
 from progression_v14 import grant_exp
 from world_engine_v16 import initialize_v16, npc_autonomy_worker
@@ -29,20 +29,39 @@ def back(dest='home'): return kb([[('⬅️ بازگشت',dest)]])
 def duel_actions(duel_id):
     return kb([[('⚔️ حمله عادی',f'duel:attack:{duel_id}'),('✨ مهارت‌ها',f'duel:skills:{duel_id}')],[('🛡️ دفاع',f'duel:guard:{duel_id}'),('📊 وضعیت',f'duel:status:{duel_id}')]])
 async def say(q,text,markup=None):
+    """Edit the current panel; never spam a new message from inline navigation."""
     try: await q.answer()
     except Exception: pass
-    try: await q.edit_message_text(text,reply_markup=markup)
-    except Exception: await q.message.reply_text(text,reply_markup=markup)
+    try:
+        if getattr(q.message,'photo',None): await q.edit_message_caption(caption=text,reply_markup=markup)
+        else: await q.edit_message_text(text,reply_markup=markup)
+    except Exception as exc:
+        if 'Message is not modified' not in str(exc): log.warning('Panel edit failed: %s',exc)
+
+async def show_photo(q,path,caption,markup=None):
+    """Only replace media on a photo panel; for text panels keep the same message."""
+    try: await q.answer()
+    except Exception: pass
+    if not getattr(q.message,'photo',None): return await say(q,caption,markup)
+    try:
+        with open(path,'rb') as photo: await q.edit_message_media(media=InputMediaPhoto(media=photo,caption=caption),reply_markup=markup)
+    except Exception as exc:
+        if 'Message is not modified' not in str(exc): log.warning('Photo panel edit failed: %s',exc)
 async def start(u,c):
     x=u.effective_user; await db.ensure_player(x.id,x.username or '',x.first_name or '')
     p=await db.player(x.id)
     if not p['character_name']:
         await u.message.reply_text('🌌 به INFINITE WORLD خوش آمدی!\n\nکلاس را انتخاب کن:',reply_markup=kb([[('🧙 جادوگر','newclass:mage'),('⚔️ جنگجو','newclass:warrior')],[('🏹 کماندار','newclass:archer'),('🗡️ قاتل','newclass:assassin')]])); return
-    await u.message.reply_text(f"🌌 خوش برگشتی، {p['character_name']}!",reply_markup=home())
+    root=make_info_card('INFINITE WORLD',['جهان زنده منتظر توست.','داستان، نبرد، جادو، همراهان و اکتشاف در یک پنل.'],'THE WORLD BEYOND LIMITS')
+    with open(root,'rb') as photo: await u.message.reply_photo(photo=photo,caption=f"🌌 خوش برگشتی، {p['character_name']}!",reply_markup=home())
 async def admin(u,c):
     if u.effective_user.id!=OWNER_ID: return await u.message.reply_text('⛔ دسترسی مجاز نیست.')
     async with db.pool.acquire() as con: count=await con.fetchval('SELECT COUNT(*) FROM players'); chars=await con.fetchval('SELECT COUNT(*) FROM players WHERE character_name IS NOT NULL')
     await u.message.reply_text(f'👑 پنل مالک\nکل کاربران: {count}\nشخصیت‌های ساخته‌شده: {chars}\nدیتابیس: متصل')
+async def story_log_once(con,uid,entry):
+    found=await con.fetchval('SELECT 1 FROM story_journal WHERE telegram_id=$1 AND chapter=0 AND entry=$2 LIMIT 1',uid,entry)
+    if not found: await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,$2)',uid,entry)
+
 async def on_cb(u,c):
     q=u.callback_query; uid=q.from_user.id; d=q.data or ''
 
@@ -447,15 +466,23 @@ async def on_cb(u,c):
                 await con.execute('UPDATE companions SET xp=$2,level=$3,bond=LEAST(100,bond+5) WHERE id=$1',pet['id'],new_xp,new_level)
                 updated=await con.fetchrow('SELECT * FROM companions WHERE id=$1',pet['id'])
                 remaining_gold=wallet['gold']-20
-        image_path=make_pet_training_card(dict(updated),gold=remaining_gold)
+        # V33: use the exact Hogen/Green Slime training artwork and edit the
+        # existing companion-card message instead of sending a second message.
+        image_path = Path(__file__).resolve().parent / 'assets' / 'slime_training_hogen.png'
         caption=(f"🏋️ تمرین همراه با موفقیت انجام شد!\n"
                  f"🐾 {updated['name']} — {updated['species']}\n"
                  f"⭐ سطح: {updated['level']} | رتبه: {updated['rank']}\n"
                  f"✨ تجربه: {updated['xp']} | صمیمیت: {updated['bond']}/100\n"
                  f"💰 هزینه: ۲۰ طلا | موجودی: {remaining_gold} طلا")
+        training_panel = kb([
+            [('🔄 تمرین دوباره (۲۰ طلا)', 'pet:train')],
+            [('🐾 همراهان', 'pet')],
+            [('⬅️ منو', 'home')]
+        ])
         await q.answer('تمرین انجام شد!')
-        with open(image_path,'rb') as photo:
-            await q.message.reply_photo(photo=photo,caption=caption,reply_markup=back('pet'))
+        with open(image_path, 'rb') as photo:
+            media = InputMediaPhoto(media=photo, caption=caption)
+            await q.message.edit_media(media=media, reply_markup=training_panel)
         return
     if d=='pet:evolve':
         async with db.pool.acquire() as con:
@@ -493,9 +520,13 @@ async def on_cb(u,c):
         return await q.answer()
     if d=='bag':
         items=await db.inventory(uid); lines=[f"{i['item_name']} × {i['quantity']}" for i in items] or ['کوله‌پشتی خالی است.','با جست‌وجو، مأموریت و نبرد آیتم به دست بیاور.']
+        have={i['item_code']:int(i['quantity']) for i in items}; buttons=[]
+        if have.get('potion',0): buttons.append([('❤️ مصرف معجون سلامتی','item:use:potion')])
+        if have.get('mana_potion',0): buttons.append([('🔷 مصرف معجون مانا','item:use:mana_potion')])
+        buttons += [[('🏪 بازار','market')],[('⬅️ بازگشت','home')]]
         path=make_info_card('کوله‌پشتی',lines,'INVENTORY / PERSONAL STORAGE')
-        with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🎒 دارایی‌های همراهت',reply_markup=back())
-        return await q.answer()
+        await show_photo(q,path,caption='🎒 دارایی‌های همراهت',markup=kb(buttons))
+        return
     if d=='eldoria:overview':
         async with db.pool.acquire() as con:
             chapter,flags=await eldoria_progress(con,uid)
@@ -598,12 +629,12 @@ async def on_cb(u,c):
         if d=='world:search':
             async with db.pool.acquire() as con:
                 enc=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1',uid)
-                if enc: return await say(q,f"🐾 هنوز با {enc['creature_name']} درگیر هستی. HP: {enc['hp']}/{enc['max_hp']}",kb([[('⚔️ مقابله','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]))
+                if enc: return await say(q,f"⚔️ هنوز درگیر {enc['creature_name']} هستی.\n❤️ سلامت دشمن: {enc['hp']}/{enc['max_hp']}\n\nحرکت بعدی را انتخاب کن.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
                 species=random.choice([('mist_slime','اسلایم مه‌آلود',24),('whisper_wolf','گرگ نجوا',32),('ruin_beetle','سوسک ویرانه',38)])
                 await con.execute('INSERT INTO story_encounters(telegram_id,creature_code,creature_name,hp,max_hp,region_code) VALUES($1,$2,$3,$4,$4,$5)',uid,species[0],species[1],species[2],w['code'])
-            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\nHP: {species[2]}\n\nمی‌توانی مقابله کنی یا آرام عقب‌نشینی کنی. اگر آن را تضعیف کنی، شاید فرصت پیوند با آن به دست آید.",kb([[('⚔️ مقابله','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]))
+            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\n\n👹 سلامت دشمن: {species[2]}/{species[2]}\n❤️ سلامت تو: {p['hp']}/{p['max_hp']}\n\nموجود راهت را سد می‌کند و حرکاتت را زیر نظر دارد. انتخاب حرکت با توست.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
         return await say(q,'برای ماجراجویی، محیط را بررسی کن یا مسیر فرعی را جست‌وجو کن.',back('world'))
-    if d.startswith('story:encounter:'):
+    if d.startswith('story:encounter:') and d.split(':')[2] != 'tame':
         action=d.split(':')[2]
         async with db.pool.acquire() as con:
             async with con.transaction():
@@ -611,21 +642,55 @@ async def on_cb(u,c):
                 if not e: return await q.answer('موجودی در کمین نیست.',show_alert=True)
                 if action=='run':
                     await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
-                    return await say(q,'از درگیری فاصله گرفتی. موجود در طبیعت ناپدید شد.',back('world'))
-                dmg=max(5,p['str_stat']+p['int_stat']//2+random.randint(2,7))
-                ehp=max(0,e['hp']-dmg); player_dmg=random.randint(2,7)
-                nhp=max(1,p['hp']-player_dmg)
-                await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,nhp)
+                    return await say(q,'🏃 از محدوده درگیری خارج شدی. صدای موجود کم‌کم در میان درختان محو می‌شود.',back('world'))
+                if action=='inspect':
+                    weakness={'mist_slime':'حرارت و ضربه‌های پی‌درپی ساختار ژله‌ای آن را ناپایدار می‌کند.','whisper_wolf':'پس از یورش سریع، برای لحظه‌ای تعادلش را از دست می‌دهد.','ruin_beetle':'زره جلویی سخت است؛ پهلوهایش هنگام چرخش آسیب‌پذیرترند.'}.get(e['creature_code'],'الگوی حرکتی آن هنوز ناشناخته است.')
+                    return await say(q,f"🔎 بررسی دشمن: {e['creature_name']}\nرتبه: E | ❤️ سلامت: {e['hp']}/{e['max_hp']}\n\n{weakness}\n\nحرکت بعدی را با توجه به رفتارش انتخاب کن.",kb([[('⚔️ حمله','story:encounter:attack'),('✨ مهارت','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 تلاش برای پیوند','story:encounter:tame')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
+                if action not in ('attack','skill','guard','dodge'):
+                    return await q.answer('حرکت نامعتبر است.',show_alert=True)
+                current_hp=int(p['hp']); max_hp=int(p['max_hp']); mp=int(p['mp'])
+                base=max(4,int(p['str_stat'])+int(p['int_stat'])//2+random.randint(1,5))
+                player_text=''; dmg=0; defended=False; dodged=False
+                if action=='attack':
+                    dmg=base
+                    player_text=random.choice(['با یک ضربه حساب‌شده به پهلوی دشمن می‌زنی.','قدم کوتاهی به جلو برمی‌داری و حمله‌ات را روی شکاف زره متمرکز می‌کنی.','ضربه‌ات به هدف می‌رسد و موجود چند قدم عقب می‌رود.'])
+                elif action=='skill':
+                    if mp<8: return await q.answer('مانای کافی نداری؛ برای مهارت به ۸ مانا نیاز است.',show_alert=True)
+                    dmg=max(base+5,int(base*1.55)+random.randint(0,3)); mp-=8
+                    await con.execute('UPDATE players SET mp=$2 WHERE telegram_id=$1',uid,mp)
+                    player_text='✨ انرژی در دستانت جمع می‌شود و مهارتت با موجی از نیرو به دشمن برخورد می‌کند.'
+                elif action=='guard':
+                    defended=True; player_text='🛡️ حالت دفاعی می‌گیری و ضربه بعدی را با ساعد و سلاح مهار می‌کنی.'
+                elif action=='dodge':
+                    dodged=True; player_text='💨 وزن بدنت را جابه‌جا می‌کنی و آماده‌ای در آخرین لحظه از مسیر حمله کنار بروی.'
+                ehp=max(0,int(e['hp'])-dmg)
                 if ehp==0:
                     await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
                     await con.execute('UPDATE players SET gold=gold+8 WHERE telegram_id=$1',uid)
                     await grant_exp(con,uid,18)
-                    return await say(q,f"⚔️ {e['creature_name']} شکست خورد.\nآسیب تو: {dmg} | آسیب دریافتی: {player_dmg}\n+۱۸ تجربه و ۸ طلا",kb([[('🔎 جست‌وجوی دوباره','world:search')],[('🌍 جهان','world')]]))
-                await con.execute('UPDATE story_encounters SET hp=$2,weakened=($2<=GREATEST(8,max_hp/3)) WHERE telegram_id=$1',uid,ehp)
-                weakened=ehp<=max(8,e['max_hp']//3)
-        buttons=[[('⚔️ ادامه نبرد','story:encounter:attack')],[('🕊️ عقب‌نشینی','story:encounter:run')]]
-        if weakened: buttons.insert(1,[('🐾 تلاش برای پیوند','story:encounter:tame')])
-        return await say(q,f"⚔️ ضربه وارد شد: {dmg}\n{e['creature_name']} — HP: {ehp}/{e['max_hp']}\nHP تو: {nhp}/{p['max_hp']}\n"+('موجود ضعیف شده؛ می‌توانی برای پیوند تلاش کنی.' if weakened else 'هنوز به اندازه کافی ضعیف نشده است.'),kb(buttons))
+                    return await say(q,f"⚔️ نبرد به پایان رسید\n\n{player_text}\n💥 آسیب واردشده: {dmg}\n\n👹 {e['creature_name']} دیگر توان ادامه ندارد و روی زمین می‌افتد.\n🏆 پاداش: ۱۸ تجربه و ۸ طلا\n❤️ سلامت تو: {current_hp}/{max_hp}",kb([[('🔎 جست‌وجوی دوباره','world:search')],[('🌍 بازگشت به جهان','world')]]))
+                enemy_attack=random.randint(4,8)
+                if dodged:
+                    chance=min(85,45+int(p['agi'])*3)
+                    if random.randint(1,100)<=chance:
+                        enemy_attack=0; enemy_text='👹 موجود با تمام نیرو حمله می‌کند، اما تو به‌موقع از مسیرش کنار می‌روی.'
+                    else:
+                        enemy_attack=max(1,enemy_attack//2); enemy_text='👹 حمله را کامل جاخالی نمی‌دهی؛ لبه ضربه به تو برخورد می‌کند.'
+                elif defended:
+                    enemy_attack=max(1,enemy_attack//3); enemy_text='👹 ضربه دشمن به گاردت برخورد می‌کند و بخش زیادی از نیرویش خنثی می‌شود.'
+                else:
+                    enemy_text=random.choice(['👹 دشمن از فرصت استفاده می‌کند و با حرکتی ناگهانی ضدحمله می‌زند.','👹 موجود غرش کوتاهی می‌کند و به سمتت یورش می‌آورد.','👹 پنجه یا زره دشمن از کنار دفاعت عبور می‌کند و به تو می‌رسد.'])
+                enemy_attack=max(0,enemy_attack-int(p['vit'])//5)
+                nhp=max(1,current_hp-enemy_attack)
+                await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,nhp)
+                weakened=ehp<=max(8,int(e['max_hp'])//3)
+                await con.execute('UPDATE story_encounters SET hp=$2,weakened=$3 WHERE telegram_id=$1',uid,ehp,weakened)
+                reaction=random.choice(['موجود با تردید عقب می‌کشد، اما هنوز آماده حمله است.','چنگال‌هایش را روی خاک می‌کشد و دوباره حالت تهاجمی می‌گیرد.','چشم‌هایش برای لحظه‌ای روی حرکات تو قفل می‌شود.'])
+        buttons=[[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')]]
+        if weakened: buttons.append([('🐾 تلاش برای پیوند','story:encounter:tame')])
+        buttons.append([('🏃 عقب‌نشینی','story:encounter:run')])
+        status='🟢 دشمن ضعیف شده؛ اکنون فرصت تلاش برای پیوند داری.' if weakened else '⚠️ هنوز برای پیوند به اندازه کافی ضعیف نشده است.'
+        return await say(q,f"⚔️ نبرد — {e['creature_name']}\n━━━━━━━━━━━━━━━━\n{player_text}\n"+(f'💥 آسیب تو: {dmg}\n' if dmg else '')+f"\n{enemy_text}\n🩸 آسیب دریافتی: {enemy_attack}\n\n👹 سلامت دشمن: {ehp}/{e['max_hp']}\n❤️ سلامت تو: {nhp}/{max_hp}\n🔷 مانا: {mp}/{p['max_mp']}\n\n{reaction}\n{status}",kb(buttons))
     if d=='story:encounter:tame':
         async with db.pool.acquire() as con:
             async with con.transaction():
@@ -647,7 +712,7 @@ async def on_cb(u,c):
             await con.execute('INSERT INTO story_progress(telegram_id,chapter,stage) VALUES($1,0,0) ON CONFLICT DO NOTHING',uid)
             st=await con.fetchrow('SELECT chapter,stage FROM story_progress WHERE telegram_id=$1',uid)
             entries=await con.fetch('SELECT entry FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 5',uid)
-        title='فصل اول: زمزمه‌های الدوریا'
+        title='فصل اول: زمزمه‌های الدوریا — دفتر پیشرفت'
         lines=['هوای سرد صبح از لابه‌لای سقف‌های چوبی روستا می‌گذرد.','پیرمردی کنار چاه ایستاده و به مُهری ترک‌خورده خیره شده است.','او نام تو را نمی‌داند؛ اما انگار منتظر کسی بوده.','']
         lines += [f"یادداشت: {x['entry']}" for x in entries]
         return await say(q,title+'\n\n'+'\n'.join(lines),kb([[('🗣️ نزدیک‌شدن به پیرمرد','story:elder')],[('👁️ بررسی مُهر','story:seal')],[('🧭 اطراف روستا','world:inspect')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]))
@@ -661,11 +726,11 @@ async def on_cb(u,c):
             if d=='story:elder':
                 await con.execute('UPDATE story_progress SET stage=GREATEST(stage,1),updated_at=NOW() WHERE telegram_id=$1',uid)
                 await con.execute("INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,'elder',2,'مهر شکسته') ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=story_npc_relationships.affinity+2,last_topic='مهر شکسته'",uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'پیرمرد از مُهر شکسته و صدای زیرزمین گفت.')",uid)
+                await story_log_once(con,uid,'پیرمرد از مُهر شکسته و صدای زیرزمین گفت.')
                 msg='پیرمرد نگاهش را از مُهر برمی‌دارد: «بالاخره رسیدی… نه، صبر کن. شاید اشتباه گرفته‌ام. دیشب از چاه صدای زنگ آمد. نگهبان‌ها می‌گویند راه زیرزمینی سال‌هاست بسته است. اگر دنبال پاسخ هستی، اول باید نشان مُهر را پیدا کنی.»\n\nمی‌توانی درباره چاه، نگهبان‌ها یا مُهر سؤال کنی؛ پاسخ‌ها با پیشرفت داستان باز می‌شوند.'
             else:
                 await con.execute('UPDATE story_progress SET stage=GREATEST(stage,2),updated_at=NOW() WHERE telegram_id=$1',uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'مُهر شکسته را بررسی کردی؛ نقش سه شاخه روی آن دیده می‌شود.')",uid)
+                await story_log_once(con,uid,'مُهر شکسته را بررسی کردی؛ نقش سه شاخه روی آن دیده می‌شود.')
                 msg='روی مُهر سه شاخه حک شده؛ یکی به جنگل نجواها، دیگری به چاه روستا و سومی به ویرانه‌های قدیمی اشاره دارد. پشت آن نوشته‌ای کم‌رنگ دیده می‌شود: «وقتی سه صدا یکی شوند، راه باز می‌شود.»'
         return await say(q,msg,kb([[('🗣️ پرسیدن درباره چاه','story:askwell')],[('🗣️ پرسیدن درباره جنگل','story:askforest')],[('🧭 رفتن به جنگل نجواها','story:forest')],[('📖 دفترچه','story:journal')],[('⬅️ داستان','story')]]))
     if d in ('story:askwell','story:askforest'):
@@ -679,7 +744,7 @@ async def on_cb(u,c):
         if not row: return await say(q,'مسیر جنگل در نقشه فعلی ثبت نشده؛ از اطلس و مسیرهای شناخته‌شده استفاده کن.',back('world'))
         ok,r=await db.travel(uid,row['code'])
         if not ok: return await q.answer(r,show_alert=True)
-        async with db.pool.acquire() as con: await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به جنگل نجواها رسیدی و رد سه درخت خشک را دنبال می‌کنی.')",uid)
+        async with db.pool.acquire() as con: await story_log_once(con,uid,'به جنگل نجواها رسیدی و رد سه درخت خشک را دنبال می‌کنی.')
         return await say(q,'🌲 جنگل نجواها\nسه درخت خشک در میان مه دیده می‌شوند. خاک زیر درخت میانی تازه به‌هم خورده است. از دور صدای موجودی کوچک می‌آید.',kb([[('🪵 بررسی ریشه درخت میانی','story:roots')],[('🐾 دنبال‌کردن صدا','world:search')],[('🗣️ پرس‌وجو از محیط‌بان','npc:ranger')],[('📖 دفترچه','story:journal')]]))
     if d=='story:roots':
         async with db.pool.acquire() as con:
@@ -692,7 +757,7 @@ async def on_cb(u,c):
                     return await say(q,'جعبه سنگی خالی است؛ تکه مُهر را قبلاً برداشته‌ای. صدای زنگ هنوز از زیرزمین می‌آید.',kb([[('🕳️ بررسی چاه روستا','story:well')],[('📖 دفترچه','story:journal')],[('🌍 جهان','world')]]))
                 await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'seal_fragment','تکه مُهر سه‌شاخه',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
                 await con.execute('UPDATE story_progress SET stage=GREATEST(stage,3),updated_at=NOW() WHERE telegram_id=$1',uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'تکه نخست مُهر سه‌شاخه را زیر ریشه درخت پیدا کردی.')",uid)
+                await story_log_once(con,uid,'تکه نخست مُهر سه‌شاخه را زیر ریشه درخت پیدا کردی.')
         return await say(q,'زیر ریشه‌ها جعبه‌ای سنگی پیدا می‌کنی. داخل آن تکه‌ای از همان مُهر سه‌شاخه است. وقتی آن را لمس می‌کنی، صدای زنگی از زیر زمین پاسخ می‌دهد.\n\n[تکه مُهر سه‌شاخه به کوله‌پشتی اضافه شد.]',kb([[('🕳️ بررسی چاه روستا','story:well')],[('📖 دفترچه','story:journal')],[('🎒 کوله‌پشتی','bag')]]))
     if d=='story:well':
         async with db.pool.acquire() as con:
@@ -706,11 +771,11 @@ async def on_cb(u,c):
             stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1 FOR UPDATE',uid) or 0
             if stage<4:
                 await con.execute('UPDATE story_progress SET stage=4,updated_at=NOW() WHERE telegram_id=$1',uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'ورودی تونل کریستالی را با تکه مُهر گشودی؛ صدای نگهبان در ژرفا شنیده می‌شود.')",uid)
+                await story_log_once(con,uid,'ورودی تونل کریستالی را با تکه مُهر گشودی؛ صدای نگهبان در ژرفا شنیده می‌شود.')
         return await say(q,'💎 تونل زیرزمینی کریستال\nنور آبی از دیواره‌ها می‌تابد. روی زمین ردّ پنجه و تکه‌های پوسته دیده می‌شود. راه مستقیم به تالار نگهبان می‌رسد؛ مسیر باریک سمت راست هم به لانه موجودات کوچک می‌رود. اینجا دیگر مسیر امن روستا نیست.',kb([[('🐾 بررسی ردّ پنجه‌ها','story:tracks')],[('⚔️ رفتن به تالار نگهبان','story:guardian')],[('↩️ بازگشت به چاه','story:well')],[('📔 دفترچه','story:journal')]]))
     if d=='story:tracks':
         async with db.pool.acquire() as con:
-            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'در تونل کریستالی ردّ یک اسلایم کوچک را دنبال کردی؛ موجود از تو نمی‌ترسد اما هنوز اعتماد ندارد.')",uid)
+            await story_log_once(con,uid,'در تونل کریستالی ردّ یک اسلایم کوچک را دنبال کردی؛ موجود از تو نمی‌ترسد اما هنوز اعتماد ندارد.')
         return await say(q,'ردّ پنجه‌ها به حفره‌ای گرم می‌رسد. یک اسلایم سبز کوچک پشت بلور پنهان شده؛ زخمی نیست و حالت دفاعی دارد. اگر با عجله نزدیک شوی فرار می‌کند. ابتدا آرام نزدیک شو یا خوراکی مناسب پیدا کن.',kb([[('🌿 نزدیک‌شدن آرام','story:slime_approach')],[('🎒 بررسی کوله‌پشتی','bag')],[('⬅️ تونل','story:tunnel')]]))
     if d=='story:slime_approach':
         async with db.pool.acquire() as con:
@@ -718,7 +783,7 @@ async def on_cb(u,c):
             bond=await con.fetchval("SELECT 1 FROM companions WHERE telegram_id=$1 AND species='اسلایم سبز' LIMIT 1",uid)
             if bond:
                 return await say(q,'اسلایم سبز همراه توست و از دیدنت آرام می‌شود.',kb([[('🐾 همراهان','pet')],[('💎 تونل','story:tunnel')]]))
-            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'اسلایم سبز را در حفره تونل دیدی؛ برای جلب اعتمادش باید خوراک ژله‌ای پیدا کنی.')",uid)
+            await story_log_once(con,uid,'اسلایم سبز را در حفره تونل دیدی؛ برای جلب اعتمادش باید خوراک ژله‌ای پیدا کنی.')
         return await say(q,'اسلایم سبز سرش را از پشت بلور بیرون می‌آورد. چند لحظه نگاهت می‌کند و دوباره عقب می‌رود. از خودش دفاع نمی‌کند؛ فقط به چیزی شبیه خوراک ژله‌ای واکنش نشان می‌دهد. شاید کشاورز یا کیمیاگر بداند چه چیزی دوست دارد.',kb([[('🗣️ پرسیدن از کشاورز','npc:farmer')],[('🧪 پرسیدن از کیمیاگر','npc:alchemist')],[('💎 بازگشت به تونل','story:tunnel')]]))
     if d=='story:gel':
         async with db.pool.acquire() as con:
@@ -727,7 +792,7 @@ async def on_cb(u,c):
                 if qty:
                     return await say(q,'مقداری ژله کریستالی در کوله‌پشتی داری؛ آن را به اسلایم بده.',kb([[('🍃 خوراندن ژله به اسلایم','story:slime_feed')],[('🎒 کوله‌پشتی','bag')]]))
                 await con.execute("INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,'crystal_gel','ژله کریستالی',1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1",uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'از دیواره نمناک تونل یک تکه ژله کریستالی جدا کردی؛ شاید خوراک اسلایم باشد.')",uid)
+                await story_log_once(con,uid,'از دیواره نمناک تونل یک تکه ژله کریستالی جدا کردی؛ شاید خوراک اسلایم باشد.')
         return await say(q,'از دیواره نمناک، ژله‌ای شفاف و آبی‌رنگ جدا می‌کنی. اسلایم سبز با دیدن آن از پشت بلور بیرون می‌آید؛ حالا می‌توانی آن را امتحان کنی.',kb([[('🍃 خوراندن ژله به اسلایم','story:slime_feed')],[('🎒 کوله‌پشتی','bag')]]))
     if d=='story:slime_feed':
         async with db.pool.acquire() as con:
@@ -741,22 +806,22 @@ async def on_cb(u,c):
                 await con.execute("UPDATE inventory SET quantity=quantity-1 WHERE telegram_id=$1 AND item_code='crystal_gel'",uid)
                 pet=await con.fetchrow("INSERT INTO companions(telegram_id,name,species,rank,level,bond,active) VALUES($1,'اسلایم','اسلایم سبز','E',1,35,$2) RETURNING id",uid,count==0)
                 await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'befriended','Crystal Underground')",pet['id'],uid)
-                await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'اسلایم سبز ژله کریستالی را پذیرفت و با تو پیوند بست؛ نخستین همراهت را در جهان پیدا کردی.')",uid)
+                await story_log_once(con,uid,'اسلایم سبز ژله کریستالی را پذیرفت و با تو پیوند بست؛ نخستین همراهت را در جهان پیدا کردی.')
         return await say(q,'اسلایم ژله را بو می‌کند، آرام جلو می‌آید و روی دستت می‌نشیند. پیوند برقرار شد؛ نه با خرید و نه با احضار، بلکه با اعتمادسازی در جهان. 🐾',kb([[('🐾 کارت همراه','pet')],[('💎 ادامه تونل','story:tunnel')],[('📔 دفترچه داستان','story:journal')]]))
     if d=='story:guardian':
         async with db.pool.acquire() as con:
             stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
             if stage<4: return await q.answer('هنوز راه تونل را باز نکرده‌ای.',show_alert=True)
-            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به تالار نگهبان رسیدی؛ نگهبان کریستالی از تو خواست دلیل ورودت را ثابت کنی.')",uid)
+            await story_log_once(con,uid,'به تالار نگهبان رسیدی؛ نگهبان کریستالی از تو خواست دلیل ورودت را ثابت کنی.')
         return await say(q,'🗿 تالار نگهبان\nپیکره‌ای از سنگ و بلور راه را می‌بندد. صدایش در دیوارها می‌پیچد: «تکه مُهر را داری، اما هنوز معنای سه شاخه را نمی‌دانی. پیش از عبور باید ثابت کنی که فقط برای غارت نیامده‌ای.»',kb([[('🗣️ پاسخ‌دادن درباره هدفم','story:guardian_answer')],[('🔍 بررسی کتیبه‌ها','story:inscription')],[('↩️ عقب‌نشینی','story:tunnel')]]))
     if d=='story:inscription':
         async with db.pool.acquire() as con:
-            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'کتیبه می‌گوید سه شاخه مُهر نماد حافظه، پیوند و اراده‌اند.')",uid)
+            await story_log_once(con,uid,'کتیبه می‌گوید سه شاخه مُهر نماد حافظه، پیوند و اراده‌اند.')
         return await say(q,'روی کتیبه نوشته شده: «حافظه راه را نشان می‌دهد؛ پیوند نگهش می‌دارد؛ اراده در را می‌گشاید.» نگهبان دیگر دشمن به نظر نمی‌رسد؛ منتظر پاسخ توست.',kb([[('🗣️ پاسخ‌دادن','story:guardian_answer')],[('📔 دفترچه','story:journal')]]))
     if d=='story:guardian_answer':
         async with db.pool.acquire() as con:
-            await con.execute('UPDATE story_progress SET stage=GREATEST(stage,5),updated_at=NOW() WHERE telegram_id=$1',uid)
-            await con.execute("INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,'به نگهبان گفتی برای فهمیدن راز جهان آمده‌ای، نه تصاحب آن. نگهبان راه تالار بیرونی را گشود.')",uid)
+            await con.execute('UPDATE story_progress SET stage=GREATEST(stage,5),chapter=GREATEST(chapter,1),updated_at=NOW() WHERE telegram_id=$1',uid)
+            await story_log_once(con,uid,'به نگهبان گفتی برای فهمیدن راز جهان آمده‌ای، نه تصاحب آن. نگهبان راه تالار بیرونی را گشود.')
         return await say(q,'نگهبان چند لحظه خاموش می‌ماند. سپس زانو می‌زند و راه را باز می‌کند: «پس هنوز امیدی هست. این تنها نخستین دروازه بود، هوگن.» نامت را از کجا می‌داند؟ فصل نخست به پایان نزدیک شده، اما راز مُهر هنوز کامل نیست.',kb([[('📖 مرور ماجرا','story')],[('📔 دفترچه','story:journal')],[('🐾 همراهان','pet')],[('🌍 ادامه جهان','world')]]))
     if d=='quests':
         async with db.pool.acquire() as con:
@@ -806,16 +871,33 @@ async def on_cb(u,c):
         with open(path,'rb') as photo: await q.message.reply_photo(photo=photo,caption='🐾 پرونده همراهان',reply_markup=kb([[('🏋️ تمرین همراه (۲۰ طلا)','pet:train')],[('✨ تکامل همراه','pet:evolve')],[('📋 مدیریت همراهان','pet_manage')],[('⬅️ منو','home')]]))
         return await q.answer()
     if d=='market':
-        return await say(q,'🏪 بازار\nفعلاً بازارچه NPC فعال است:\n🧪 معجون کوچک — ۲۰ طلا\n🌿 گیاه دارویی — ۱۰ طلا',kb([[('خرید معجون (۲۰ طلا)','buy:potion')],[('خرید گیاه (۱۰ طلا)','buy:herb')],[('⬅️ بازگشت','home')]]))
+        return await say(q,'🏪 بازار دهکده\n❤️ معجون سلامتی — ۲۰ طلا (بازیابی ۳۵ HP)\n🔷 معجون مانا — ۲۵ طلا (بازیابی ۳۰ MP)\n🌿 گیاه دارویی — ۱۰ طلا',kb([[('❤️ معجون سلامتی — ۲۰ طلا','buy:potion')],[('🔷 معجون مانا — ۲۵ طلا','buy:mana_potion')],[('🌿 گیاه دارویی — ۱۰ طلا','buy:herb')],[('🎒 کوله‌پشتی','bag')],[('⬅️ بازگشت','home')]]))
     if d.startswith('buy:'):
-        code=d.split(':')[1]; price=20 if code=='potion' else 10; name='معجون کوچک' if code=='potion' else 'گیاه دارویی'
+        code=d.split(':',1)[1]; catalog={'potion':(20,'معجون سلامتی'),'mana_potion':(25,'معجون مانا'),'herb':(10,'گیاه دارویی')}
+        if code not in catalog: return await q.answer('این کالا موجود نیست.',show_alert=True)
+        price,name=catalog[code]
         async with db.pool.acquire() as con:
             async with con.transaction():
                 row=await con.fetchrow('SELECT gold FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
                 if row['gold']<price: return await q.answer('طلای کافی نداری.',show_alert=True)
                 await con.execute('UPDATE players SET gold=gold-$2 WHERE telegram_id=$1',uid,price)
                 await con.execute('INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,$2,$3,1) ON CONFLICT(telegram_id,item_code) DO UPDATE SET quantity=inventory.quantity+1',uid,code,name)
-        return await say(q,f'✅ {name} خریداری شد.',kb([[('🏪 بازار','market')],[('⬅️ منو','home')]]))
+        return await say(q,f'✅ {name} خریداری شد و به کوله‌پشتی رفت.',kb([[('🎒 کوله‌پشتی','bag')],[('🏪 بازار','market')],[('⬅️ منو','home')]]))
+    if d.startswith('item:use:'):
+        code=d.split(':',2)[2]; specs={'potion':('معجون سلامتی',35,'hp'),'mana_potion':('معجون مانا',30,'mp')}
+        if code not in specs: return await q.answer('این وسیله قابل استفاده نیست.',show_alert=True)
+        name,amount,kind=specs[code]; col='hp' if kind=='hp' else 'mp'; maxcol='max_hp' if kind=='hp' else 'max_mp'
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                item=await con.fetchrow('SELECT quantity FROM inventory WHERE telegram_id=$1 AND item_code=$2 FOR UPDATE',uid,code)
+                if not item or item['quantity']<1: return await q.answer('از این معجون در کوله‌پشتی نداری.',show_alert=True)
+                before=await con.fetchrow(f'SELECT {col},{maxcol} FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                if before[col]>=before[maxcol]: return await q.answer('این نوار همین حالا کامل است.',show_alert=True)
+                after=min(before[maxcol],before[col]+amount); restored=after-before[col]
+                await con.execute(f'UPDATE players SET {col}=$2 WHERE telegram_id=$1',uid,after)
+                await con.execute('UPDATE inventory SET quantity=quantity-1 WHERE telegram_id=$1 AND item_code=$2',uid,code)
+        label='سلامتی' if kind=='hp' else 'مانا'
+        return await say(q,f'🧪 {name} مصرف شد.\n{label}: {before[col]} → {after} (+{restored})',kb([[('🎒 کوله‌پشتی','bag')],[('⚔️ ادامه ماجراجویی','world')]]))
     if d=='guild':
         async with db.pool.acquire() as con:
             mine=await con.fetchrow("SELECT g.id,g.name,gm.role FROM guild_members gm JOIN guilds g ON g.id=gm.guild_id WHERE gm.telegram_id=$1",uid)
@@ -1383,30 +1465,16 @@ async def allocate_command(update, context):
     await update.message.reply_text(f'✅ {amount} امتیاز به {col} اضافه شد.')
 
 async def send_world_map(target, uid):
-    # Render one shared atlas for /map and the in-game atlas button.
+    # Use the exact approved Cosmic Realm map artwork, not a regenerated atlas.
+    image_path=Path(__file__).parent/'assets'/'infinite_world_cosmic_map.png'
     async with db.pool.acquire() as con:
-        rows = await con.fetch('SELECT continent,COUNT(*) AS total FROM world_regions GROUP BY continent')
-        discovered = await con.fetch('SELECT r.continent,COUNT(*) AS total FROM discoveries d JOIN world_regions r ON r.code=d.region_code WHERE d.telegram_id=$1 GROUP BY r.continent', uid)
-        ai_rows = await con.fetch('SELECT continent_code,COUNT(*) AS total FROM living_locations GROUP BY continent_code')
-        ai_discovered = await con.fetch('SELECT l.continent_code,COUNT(*) AS total FROM living_player_discoveries d JOIN living_locations l ON l.code=d.location_code WHERE d.telegram_id=$1 GROUP BY l.continent_code', uid)
-    counts = {r['continent']: int(r['total']) for r in rows}
-    own = {r['continent']: int(r['total']) for r in discovered}
-    aliases = {'drakmor':'آتش‌فام','abyssal':'ژرفا','sylvaris':'سبزینه','nocturne':'شفق','celestia':'آسمان','frozen_wastes':'یخ‌سپید','the_void':'تاج اژدها'}
-    for row in ai_rows:
-        fa = aliases.get(row['continent_code'])
-        if fa:
-            counts[fa] = counts.get(fa, 0) + int(row['total'])
-    for row in ai_discovered:
-        fa = aliases.get(row['continent_code'])
-        if fa:
-            own[fa] = own.get(fa, 0) + int(row['total'])
-    path = make_world_map(counts, own)
-    caption = ('🗺️ اطلس تصویری INFINITE WORLD\n'
-               'سبز: برای این قاره محتوا ثبت شده است.\n'
-               'تعداد مناطق شامل مناطق پایه و مکان‌های تولیدشده با Gemini است.\n'
-               'برای سفر، از منوی جهان مسیرهای قابل‌دسترسی را انتخاب کن.')
-    with open(path, 'rb') as photo:
-        await target.reply_photo(photo=photo, caption=caption)
+        pos=await con.fetchrow("SELECT r.name,r.continent FROM player_world w JOIN world_regions r ON r.code=w.region_code WHERE w.telegram_id=$1",uid)
+    caption='🗺️ نقشه اصلی جهان INFINITE WORLD\n'
+    if pos:
+        caption+=f"📍 موقعیت ثبت‌شده تو: {pos['name']} — {pos['continent']}\n"
+    caption+='نقشه تصویری جهان؛ برای سفر و انتخاب مقصد از بخش مسیرهای شناخته‌شده استفاده کن.'
+    with open(image_path,'rb') as photo:
+        await target.reply_photo(photo=photo,caption=caption)
 
 async def map_command(update, context):
     player = await db.player(update.effective_user.id)
