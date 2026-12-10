@@ -18,9 +18,12 @@ class Database:
               mp INT NOT NULL DEFAULT 50, max_mp INT NOT NULL DEFAULT 50, str_stat INT NOT NULL DEFAULT 5,
               agi INT NOT NULL DEFAULT 5, vit INT NOT NULL DEFAULT 5, int_stat INT NOT NULL DEFAULT 5,
               wis INT NOT NULL DEFAULT 5, luk INT NOT NULL DEFAULT 5, gold BIGINT NOT NULL DEFAULT 50,
+              is_dead BOOLEAN NOT NULL DEFAULT FALSE, death_count INT NOT NULL DEFAULT 0,
               title TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
             ALTER TABLE players ADD COLUMN IF NOT EXISTS wis INT NOT NULL DEFAULT 5;
             ALTER TABLE players ADD COLUMN IF NOT EXISTS luk INT NOT NULL DEFAULT 5;
+            ALTER TABLE players ADD COLUMN IF NOT EXISTS is_dead BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE players ADD COLUMN IF NOT EXISTS death_count INT NOT NULL DEFAULT 0;
             CREATE TABLE IF NOT EXISTS inventory(id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL REFERENCES players ON DELETE CASCADE,
               item_code TEXT NOT NULL, item_name TEXT NOT NULL, quantity INT NOT NULL DEFAULT 1 CHECK(quantity>=0),
               UNIQUE(telegram_id,item_code));
@@ -340,6 +343,14 @@ class Database:
               id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL REFERENCES players(telegram_id) ON DELETE CASCADE,
               chapter INT NOT NULL, entry TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
             CREATE INDEX IF NOT EXISTS idx_story_journal_user ON story_journal(telegram_id,id DESC);
+            CREATE TABLE IF NOT EXISTS story_reply_state(
+              telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
+              prompt_message_id BIGINT, prompt_kind TEXT NOT NULL DEFAULT 'story',
+              prompt_key TEXT NOT NULL DEFAULT '', updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE TABLE IF NOT EXISTS companion_battle_state(
+              telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
+              companion_id BIGINT REFERENCES companions(id) ON DELETE SET NULL,
+              last_action TEXT NOT NULL DEFAULT '', updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
             """)
     async def ensure_player(self, uid, username, first):
         async with self.pool.acquire() as c:
