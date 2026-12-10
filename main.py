@@ -465,7 +465,7 @@ async def on_cb(u,c):
                 while new_xp >= new_level*100:
                     new_xp -= new_level*100
                     new_level += 1
-                await con.execute('UPDATE companions SET xp=$2,level=$3,bond=LEAST(100,bond+5) WHERE id=$1',pet['id'],new_xp,new_level)
+                await con.execute('UPDATE companions SET xp=$2,level=$3,bond=LEAST(100,bond+5),max_hp=GREATEST(max_hp,30+$3*5),hp=LEAST(GREATEST(max_hp,30+$3*5),hp+12) WHERE id=$1',pet['id'],new_xp,new_level)
                 updated=await con.fetchrow('SELECT * FROM companions WHERE id=$1',pet['id'])
                 remaining_gold=wallet['gold']-20
         # Choose artwork from the actual companion species, never from the
@@ -475,6 +475,8 @@ async def on_cb(u,c):
         species_text = str(updated['species']).lower()
         if any(k in species_text for k in ('گرگ نجوا','whisper_wolf','گرگ')):
             image_path = asset_dir / 'whisper_wolf_training.png'
+        elif any(k in species_text for k in ('سوسک ویرانه','ruin_beetle','سوسک')):
+            image_path = asset_dir / 'ruin_beetle_training.png'
         elif any(k in species_text for k in ('اسلایم سبز','mist_slime','اسلایم')):
             image_path = asset_dir / 'slime_training_hogen.png'
         else:
@@ -639,10 +641,10 @@ async def on_cb(u,c):
         if d=='world:search':
             async with db.pool.acquire() as con:
                 enc=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1',uid)
-                if enc: return await say(q,f"⚔️ هنوز درگیر {enc['creature_name']} هستی.\n❤️ سلامت دشمن: {enc['hp']}/{enc['max_hp']}\n\nحرکت بعدی را انتخاب کن.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
+                if enc: return await say(q,f"⚔️ هنوز درگیر {enc['creature_name']} هستی.\n❤️ سلامت دشمن: {enc['hp']}/{enc['max_hp']}\n\nحرکت بعدی را انتخاب کن.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
                 species=random.choice([('mist_slime','اسلایم مه‌آلود',24),('whisper_wolf','گرگ نجوا',32),('ruin_beetle','سوسک ویرانه',38)])
                 await con.execute('INSERT INTO story_encounters(telegram_id,creature_code,creature_name,hp,max_hp,region_code) VALUES($1,$2,$3,$4,$4,$5)',uid,species[0],species[1],species[2],w['code'])
-            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\n\n👹 سلامت دشمن: {species[2]}/{species[2]}\n❤️ سلامت تو: {p['hp']}/{p['max_hp']}\n\nموجود راهت را سد می‌کند و حرکاتت را زیر نظر دارد. انتخاب حرکت با توست.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
+            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\n\n👹 سلامت دشمن: {species[2]}/{species[2]}\n❤️ سلامت تو: {p['hp']}/{p['max_hp']}\n\nموجود راهت را سد می‌کند و حرکاتت را زیر نظر دارد. انتخاب حرکت با توست.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
         return await say(q,'برای ماجراجویی، محیط را بررسی کن یا مسیر فرعی را جست‌وجو کن.',back('world'))
     if d.startswith('story:encounter:') and d.split(':')[2] != 'tame':
         action=d.split(':')[2]
@@ -656,12 +658,31 @@ async def on_cb(u,c):
                 if action=='inspect':
                     weakness={'mist_slime':'حرارت و ضربه‌های پی‌درپی ساختار ژله‌ای آن را ناپایدار می‌کند.','whisper_wolf':'پس از یورش سریع، برای لحظه‌ای تعادلش را از دست می‌دهد.','ruin_beetle':'زره جلویی سخت است؛ پهلوهایش هنگام چرخش آسیب‌پذیرترند.'}.get(e['creature_code'],'الگوی حرکتی آن هنوز ناشناخته است.')
                     return await say(q,f"🔎 بررسی دشمن: {e['creature_name']}\nرتبه: E | ❤️ سلامت: {e['hp']}/{e['max_hp']}\n\n{weakness}\n\nحرکت بعدی را با توجه به رفتارش انتخاب کن.",kb([[('⚔️ حمله','story:encounter:attack'),('✨ مهارت','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 تلاش برای پیوند','story:encounter:tame')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
-                if action not in ('attack','skill','guard','dodge'):
+                if action not in ('attack','skill','guard','dodge','pet','void'):
                     return await q.answer('حرکت نامعتبر است.',show_alert=True)
                 current_hp=int(p['hp']); max_hp=int(p['max_hp']); mp=int(p['mp'])
                 base=max(4,int(p['str_stat'])+int(p['int_stat'])//2+random.randint(1,5))
                 player_text=''; dmg=0; defended=False; dodged=False
-                if action=='attack':
+                pet_note=''
+                if action=='void':
+                    talent=await con.fetchval('SELECT talent_name FROM player_talents WHERE telegram_id=$1',uid)
+                    if talent not in ('VOID SOVEREIGN','VOID SPARK'):
+                        return await q.answer('قدرت خلأ فقط برای دارنده استعداد خلأ فعال است.',show_alert=True)
+                    if mp<12: return await q.answer('برای قدرت خلأ به ۱۲ مانا نیاز داری.',show_alert=True)
+                    dmg=base+int(p['int_stat'])*2+random.randint(10,16); mp-=12
+                    player_text='🌌 شکاف تاریکی باز می‌شود؛ انرژی خلأ به شکل موجی فشرده به دشمن برخورد می‌کند.'
+                    await con.execute('UPDATE players SET mp=$2 WHERE telegram_id=$1',uid,mp)
+                elif action=='pet':
+                    pet=await con.fetchrow('SELECT * FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1 FOR UPDATE',uid)
+                    if not pet: return await q.answer('همراه فعالی نداری. از /petlist و /petactive استفاده کن.',show_alert=True)
+                    if int(pet['hp'])<=0: return await q.answer('همراه خسته است؛ با تمرین همراه کمیابی‌اش را بازیابی کن.',show_alert=True)
+                    dmg=max(3,int(pet['level'])*3+int(pet['bond'])//10+random.randint(2,6))
+                    pet_loss=random.randint(2,5)
+                    pet_hp=max(0,int(pet['hp'])-pet_loss)
+                    await con.execute('UPDATE companions SET hp=$2,max_hp=GREATEST(max_hp,30+level*5) WHERE id=$1',pet['id'],pet_hp)
+                    player_text=f"🐾 {pet['name']} به فرمانت حمله می‌کند و {dmg} آسیب وارد می‌کند."
+                    pet_note=f'\n🩹 آسیب همراه: {pet_loss} | سلامت همراه: {pet_hp}/{pet["max_hp"]}'
+                elif action=='attack':
                     dmg=base
                     player_text=random.choice(['با یک ضربه حساب‌شده به پهلوی دشمن می‌زنی.','قدم کوتاهی به جلو برمی‌داری و حمله‌ات را روی شکاف زره متمرکز می‌کنی.','ضربه‌ات به هدف می‌رسد و موجود چند قدم عقب می‌رود.'])
                 elif action=='skill':
@@ -696,11 +717,11 @@ async def on_cb(u,c):
                 weakened=ehp<=max(8,int(e['max_hp'])//3)
                 await con.execute('UPDATE story_encounters SET hp=$2,weakened=$3 WHERE telegram_id=$1',uid,ehp,weakened)
                 reaction=random.choice(['موجود با تردید عقب می‌کشد، اما هنوز آماده حمله است.','چنگال‌هایش را روی خاک می‌کشد و دوباره حالت تهاجمی می‌گیرد.','چشم‌هایش برای لحظه‌ای روی حرکات تو قفل می‌شود.'])
-        buttons=[[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🔎 بررسی دشمن','story:encounter:inspect')]]
+        buttons=[[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')]]
         if weakened: buttons.append([('🐾 تلاش برای پیوند','story:encounter:tame')])
         buttons.append([('🏃 عقب‌نشینی','story:encounter:run')])
         status='🟢 دشمن ضعیف شده؛ اکنون فرصت تلاش برای پیوند داری.' if weakened else '⚠️ هنوز برای پیوند به اندازه کافی ضعیف نشده است.'
-        return await say(q,f"⚔️ نبرد — {e['creature_name']}\n━━━━━━━━━━━━━━━━\n{player_text}\n"+(f'💥 آسیب تو: {dmg}\n' if dmg else '')+f"\n{enemy_text}\n🩸 آسیب دریافتی: {enemy_attack}\n\n👹 سلامت دشمن: {ehp}/{e['max_hp']}\n❤️ سلامت تو: {nhp}/{max_hp}\n🔷 مانا: {mp}/{p['max_mp']}\n\n{reaction}\n{status}",kb(buttons))
+        return await say(q,f"⚔️ نبرد — {e['creature_name']}\n━━━━━━━━━━━━━━━━\n{player_text}\n"+(f'💥 آسیب تو: {dmg}\n' if dmg else '')+f"\n{enemy_text}\n🩸 آسیب دریافتی: {enemy_attack}\n\n👹 سلامت دشمن: {ehp}/{e['max_hp']}\n❤️ سلامت تو: {nhp}/{max_hp}\n🔷 مانا: {mp}/{p['max_mp']}\n\n{reaction}{pet_note}\n{status}",kb(buttons))
     if d=='story:encounter:tame':
         async with db.pool.acquire() as con:
             async with con.transaction():
@@ -722,10 +743,43 @@ async def on_cb(u,c):
             await con.execute('INSERT INTO story_progress(telegram_id,chapter,stage) VALUES($1,0,0) ON CONFLICT DO NOTHING',uid)
             st=await con.fetchrow('SELECT chapter,stage FROM story_progress WHERE telegram_id=$1',uid)
             entries=await con.fetch('SELECT entry FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 5',uid)
-        title='فصل اول: زمزمه‌های الدوریا — دفتر پیشرفت'
-        lines=['هوای سرد صبح از لابه‌لای سقف‌های چوبی روستا می‌گذرد.','پیرمردی کنار چاه ایستاده و به مُهری ترک‌خورده خیره شده است.','او نام تو را نمی‌داند؛ اما انگار منتظر کسی بوده.','']
-        lines += [f"یادداشت: {x['entry']}" for x in entries]
-        return await say(q,title+'\n\n'+'\n'.join(lines),kb([[('🗣️ نزدیک‌شدن به پیرمرد','story:elder')],[('👁️ بررسی مُهر','story:seal')],[('🧭 اطراف روستا','world:inspect')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]))
+            origin=await con.fetchrow('SELECT character_name,race,class_name FROM players WHERE telegram_id=$1',uid)
+            talent=await con.fetchval('SELECT talent_name FROM player_talents WHERE telegram_id=$1',uid)
+            decisions=await con.fetch('SELECT decision_key,choice FROM story_decisions WHERE telegram_id=$1 AND chapter=1 ORDER BY id',uid)
+            active_pet=await con.fetchrow('SELECT name,species FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1',uid)
+        cname=(origin['character_name'] if origin and origin['character_name'] else 'ماجراجو')
+        race=(origin['race'] if origin and origin['race'] else 'unknown')
+        cls=(origin['class_name'] if origin and origin['class_name'] else 'unknown')
+        race_fa=RACES.get(race,race); cls_fa=CLASSES.get(cls,cls)
+        title='فصل اول: زمزمه‌های الدوریا — داستان شخصی '+cname
+        if st['stage']==0:
+            lines=[f'🌫️ سپیده‌دمی سرد در حاشیه الدوریا؛ {cname}، {race_fa} و {cls_fa}، با گذشته‌ای که هنوز همه‌اش را به یاد نمی‌آورد، کنار چاه روستا به هوش می‌آید.',
+                   'پیرمردی کنار چاه ایستاده؛ نگاهش ابتدا به نشانه‌های نژاد تو و سپس به ابزار و شیوه حرکتت می‌افتد.',
+                   (f'✨ استعداد ثبت‌شده‌ات، {talent}، برای لحظه‌ای زیر پوستت می‌درخشد.' if talent else 'درونت نیرویی ناشناخته تکان می‌خورد؛ هنوز نامش را نمی‌دانی.'),
+                   (f'🐾 همراهت {active_pet["name"]} ({active_pet["species"]}) از پشت سرت مراقب پیرمرد است.' if active_pet else 'فعلاً همراهی نداری؛ اما ردّ پنجه‌ای کوچک کنار چاه دیده می‌شود.'),
+                   'پیرمرد می‌گوید: «این مُهر برای هرکس یک خاطره را بیدار می‌کند. قبل از آن‌که نشانش بدهم، بگو با چه نیتی آمده‌ای.»']
+        else:
+            lines=[f'📍 پیشرفت شخصی {cname}: فصل {st["chapter"]+1}، مرحله {st["stage"]}.',f'نژاد: {race_fa} | کلاس: {cls_fa} | استعداد: {talent or "هنوز ثبت نشده"}.']
+            if active_pet: lines.append(f'همراه فعال: {active_pet["name"]} — {active_pet["species"]}.')
+        if decisions: lines.append('🧭 تصمیم‌های ثبت‌شده: '+ '، '.join(f"{x['decision_key']}={x['choice']}" for x in decisions[-3:]))
+        lines += ['']+[f"یادداشت: {x['entry']}" for x in entries]
+        buttons=[[('🗣️ نزدیک‌شدن به پیرمرد','story:elder')],[('👁️ بررسی مُهر','story:seal')],[('🧭 اطراف روستا','world:inspect')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]
+        if st['stage']==0 and not any(x['decision_key']=='opening_intent' for x in decisions): buttons.insert(0,[('🛡️ نیت من: محافظت','story:choice:protect'),('🔍 نیت من: کشف حقیقت','story:choice:truth')]); buttons.insert(1,[('👑 نیت من: قدرت','story:choice:power')])
+        return await say(q,title+'\n\n'+'\n'.join(lines),kb(buttons))
+    if d.startswith('story:choice:'):
+        choice=d.split(':',2)[2]
+        choices={'protect':('محافظت','پیرمرد با شنیدن نیتت آرام‌تر می‌شود؛ مُهر را طوری نگه می‌دارد که بتوانی از آن دفاع کنی.','نگهبانان مسیر در ادامه داستان اعتماد اولیه بیشتری نشان می‌دهند.'),
+                 'truth':('کشف حقیقت','پیرمرد لبخند محوی می‌زند؛ می‌گوید مُهر فقط به کسی پاسخ می‌دهد که پرسش درست داشته باشد.','سرنخ‌های مربوط به تاریخ مُهر در دفترچه برجسته می‌شوند.'),
+                 'power':('قدرت','نگاه پیرمرد سرد می‌شود؛ هشدار می‌دهد که مُهر به اراده پاسخ می‌دهد، نه طمع.','ساکنان محتاط‌تر برخورد می‌کنند؛ مسیر اثبات شایستگی برایت مهم‌تر می‌شود.')}
+        if choice not in choices: return await q.answer('این انتخاب معتبر نیست.',show_alert=True)
+        label,body,effect=choices[choice]
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                await con.execute("INSERT INTO story_decisions(telegram_id,chapter,decision_key,choice,consequence) VALUES($1,1,'opening_intent',$2,$3) ON CONFLICT(telegram_id,chapter,decision_key) DO NOTHING",uid,choice,effect)
+                saved=await con.fetchval("SELECT choice FROM story_decisions WHERE telegram_id=$1 AND chapter=1 AND decision_key='opening_intent'",uid)
+                if saved!=choice: return await q.answer('این تصمیم قبلاً ثبت شده و قابل تغییر نیست.',show_alert=True)
+                await story_log_once(con,uid,'نیت آغازین را انتخاب کردی: '+label+' — '+body)
+        return await say(q,'🧭 انتخابت ثبت شد: '+label+'\n\n'+body+'\n\n'+effect,kb([[('ادامه گفت‌وگو با پیرمرد','story:elder')],[('📖 داستان من','story')]]))
     if d=='story:journal':
         async with db.pool.acquire() as con: rows=await con.fetch('SELECT chapter,entry,created_at FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 20',uid)
         return await say(q,'📔 دفترچه ماجرا\n'+('\n'.join('• '+r['entry'] for r in rows) if rows else 'هنوز چیزی ثبت نشده است.'),back('story'))

@@ -52,6 +52,8 @@ class Database:
             ALTER TABLE market_listings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
             ALTER TABLE companions ADD COLUMN IF NOT EXISTS xp INT NOT NULL DEFAULT 0;
             ALTER TABLE companions ADD COLUMN IF NOT EXISTS evolution TEXT NOT NULL DEFAULT '';
+            ALTER TABLE companions ADD COLUMN IF NOT EXISTS hp INT NOT NULL DEFAULT 30;
+            ALTER TABLE companions ADD COLUMN IF NOT EXISTS max_hp INT NOT NULL DEFAULT 30;
             CREATE TABLE IF NOT EXISTS duel_turns(
               duel_id BIGINT PRIMARY KEY REFERENCES pvp_duels(id) ON DELETE CASCADE,
               turn_owner BIGINT NOT NULL, challenger_hp INT NOT NULL, target_hp INT NOT NULL,
@@ -319,6 +321,12 @@ class Database:
               telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
               chapter INT NOT NULL DEFAULT 0, stage INT NOT NULL DEFAULT 0,
               flags JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE TABLE IF NOT EXISTS story_decisions(
+              id BIGSERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL REFERENCES players(telegram_id) ON DELETE CASCADE,
+              chapter INT NOT NULL DEFAULT 1, decision_key TEXT NOT NULL, choice TEXT NOT NULL,
+              consequence TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              UNIQUE(telegram_id, chapter, decision_key));
+            CREATE INDEX IF NOT EXISTS idx_story_decisions_user ON story_decisions(telegram_id, chapter);
             CREATE TABLE IF NOT EXISTS story_encounters(
               telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
               creature_code TEXT NOT NULL, creature_name TEXT NOT NULL, hp INT NOT NULL,

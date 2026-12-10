@@ -44,30 +44,87 @@ def make_pet_training_card(pet, gold=0, output=None):
         yy = 245 + i*34
         d.line((260, yy, 350, yy-18), fill=(64, 119, 170), width=4)
         d.line((735, yy-15, 830, yy+5), fill=(64, 119, 170), width=4)
-    # Distinct fantasy companion body; slime-like base with species accents
+    # Species-aware fantasy illustration. Each family has a distinct silhouette;
+    # unknown species are deterministically classified from their own name.
+    import hashlib
     cx, cy = 545, 410
-    body = (75, 205, 166)
-    sp = species.lower()
-    if any(k in sp for k in ('آتش','fire','dragon','اژدها')): body=(225,112,75)
-    elif any(k in sp for k in ('یخ','ice','بلور','crystal')): body=(105,185,235)
-    elif any(k in sp for k in ('سایه','shadow','undead','نامیرا')): body=(132,120,190)
-    elif any(k in sp for k in ('نور','angel','فرشته')): body=(232,205,120)
-    # shadow and body
-    d.ellipse((410, 515, 680, 590), fill=(7, 13, 26))
-    d.ellipse((405, 300, 685, 555), fill=body, outline=(205, 245, 255), width=7)
-    d.ellipse((450, 330, 555, 390), fill=tuple(min(255,c+35) for c in body))
-    # ears/horns according to creature family
-    if any(k in sp for k in ('dragon','اژدها','demon','شیطان')):
-        d.polygon([(445,330),(425,245),(500,310)], fill=body, outline=(230,240,255))
-        d.polygon([(640,330),(665,245),(585,310)], fill=body, outline=(230,240,255))
-    elif any(k in sp for k in ('beast','گربه','گرگ','fox','روباه')):
-        d.polygon([(435,350),(420,255),(505,315)], fill=body, outline=(230,240,255))
-        d.polygon([(650,350),(675,255),(585,315)], fill=body, outline=(230,240,255))
-    # eyes, smile, blush
-    d.ellipse((475,405,505,440), fill=(12,24,38)); d.ellipse((585,405,615,440), fill=(12,24,38))
-    d.ellipse((484,410,493,420), fill='white'); d.ellipse((594,410,603,420), fill='white')
-    d.arc((515,425,575,475), 10, 170, fill=(22,45,55), width=5)
-    d.ellipse((445,455,475,470), fill=(245,145,145)); d.ellipse((620,455,650,470), fill=(245,145,145))
+    sp = (species + ' ' + name).lower()
+    seed = int(hashlib.sha256(sp.encode('utf-8')).hexdigest()[:8], 16)
+    palette = [((75,205,166),(190,250,225)),((225,112,75),(255,210,150)),
+               ((105,185,235),(205,240,255)),((145,125,205),(225,205,255)),
+               ((190,165,105),(245,225,165)),((100,175,125),(205,245,190))]
+    body, glow = palette[seed % len(palette)]
+    families = {
+      'insect': ('سوسک','حشره','beetle','insect','عنکبوت','spider','مورچه','ant','پروانه','butterfly'),
+      'bird': ('پرنده','عقاب','شاهین','کلاغ','جغد','bird','eagle','hawk','raven','owl','phoenix'),
+      'aquatic': ('ماهی','کوسه','نهنگ','اختاپوس','آبزی','fish','shark','whale','octopus','aquatic'),
+      'reptile': ('مار','مارمولک','تمساح','کروکودیل','snake','lizard','reptile','serpent'),
+      'dragon': ('اژدها','dragon','wyvern'),
+      'spirit': ('روح','شبح','سایه','نامیرا','روحی','spirit','ghost','shadow','undead','wraith'),
+      'stone': ('سنگ','صخره','گولم','فلزی','معدنی','stone','rock','golem','metal','crystal'),
+      'beast': ('گرگ','روباه','گربه','شیر','خرس','پلنگ','سگ','wolf','fox','cat','lion','bear','panther','dog'),
+      'slime': ('اسلایم','slime','ژله')
+    }
+    family = next((fam for fam, words in families.items() if any(w in sp for w in words)), 'beast' if seed % 2 else 'spirit')
+    d.ellipse((300,555,830,645), fill=(22,38,63), outline=(63,102,145), width=3)
+    d.ellipse((410,515,680,590), fill=(7,13,26))
+    outline=(220,240,255)
+    if family == 'insect':
+        d.ellipse((455,330,635,535), fill=body, outline=outline, width=6)
+        d.ellipse((480,270,610,390), fill=glow, outline=outline, width=5)
+        d.line((505,290,475,225), fill=body, width=10); d.line((585,290,620,225), fill=body, width=10)
+        d.arc((455,355,635,515), 80, 280, fill=outline, width=7)
+        for x in (440,650):
+            d.line((x,405,x-55,455), fill=body, width=13); d.line((x,455,x-45,500), fill=body, width=11)
+        for x in (495,595): d.ellipse((500+(x-500),335,520+(x-500),360), fill=(10,20,35))
+    elif family == 'bird':
+        d.ellipse((465,330,625,535), fill=body, outline=outline, width=6)
+        d.polygon([(475,390),(330,330),(395,470),(485,485)], fill=glow, outline=outline)
+        d.polygon([(615,390),(760,330),(695,470),(605,485)], fill=glow, outline=outline)
+        d.polygon([(525,320),(545,245),(570,320)], fill=body, outline=outline)
+        d.polygon([(535,390),(610,390),(570,435)], fill=(245,190,90))
+        d.ellipse((515,365,535,390), fill=(10,20,35)); d.ellipse((585,365,605,390), fill=(10,20,35))
+    elif family == 'aquatic':
+        d.ellipse((390,340,700,520), fill=body, outline=outline, width=6)
+        d.polygon([(400,425),(300,350),(315,500)], fill=glow, outline=outline)
+        for y in (385,430,475): d.arc((450,y,650,y+55),180,350,fill=glow,width=5)
+        d.ellipse((575,380,600,405), fill=(10,20,35))
+    elif family == 'reptile':
+        d.ellipse((430,350,670,520), fill=body, outline=outline, width=6)
+        d.polygon([(590,390),(730,350),(690,445),(620,455)], fill=body, outline=outline)
+        for x in (480,570): d.polygon([(x,360),(x+25,300),(x+55,365)], fill=glow, outline=outline)
+        d.ellipse((590,385,612,405), fill=(10,20,35))
+        for x in range(470,650,35): d.arc((x,430,x+35,470),0,180,fill=glow,width=4)
+    elif family == 'dragon':
+        d.ellipse((435,330,660,540), fill=body, outline=outline, width=6)
+        d.polygon([(465,380),(340,270),(390,455),(500,470)], fill=glow, outline=outline)
+        d.polygon([(630,380),(755,270),(705,455),(595,470)], fill=glow, outline=outline)
+        d.polygon([(475,340),(450,245),(525,315)], fill=body, outline=outline)
+        d.polygon([(615,340),(650,245),(565,315)], fill=body, outline=outline)
+        d.ellipse((500,405,525,430), fill=(10,20,35)); d.ellipse((580,405,605,430), fill=(10,20,35))
+    elif family == 'spirit':
+        d.polygon([(450,520),(465,365),(500,300),(590,285),(645,365),(660,520),(620,490),(580,545),(540,495),(490,545)], fill=body, outline=outline)
+        d.ellipse((500,380,535,415), fill=(120,235,255)); d.ellipse((575,380,610,415), fill=(120,235,255))
+        d.arc((510,420,605,485),0,180,fill=glow,width=8)
+    elif family == 'stone':
+        d.polygon([(440,520),(420,390),(485,300),(610,300),(680,405),(650,530),(545,565)], fill=body, outline=outline)
+        for x,y in ((485,360),(590,420),(520,475)): d.line((x,y,x+35,y+25),fill=glow,width=8)
+        d.ellipse((490,390,525,425),fill=(110,235,255)); d.ellipse((580,390,615,425),fill=(110,235,255))
+    elif family == 'slime':
+        d.ellipse((405,300,685,555), fill=body, outline=outline, width=7)
+        d.ellipse((470,355,500,390), fill=(10,20,35)); d.ellipse((590,355,620,390), fill=(10,20,35))
+        d.arc((510,400,585,465),0,180,fill=(10,40,45),width=6)
+    else: # quadruped beast silhouette
+        d.ellipse((420,365,675,525), fill=body, outline=outline, width=6)
+        d.ellipse((570,300,700,430), fill=body, outline=outline, width=6)
+        d.polygon([(590,325),(575,245),(640,300)], fill=body, outline=outline)
+        d.polygon([(650,315),(700,250),(695,350)], fill=body, outline=outline)
+        for x in (465,610): d.rounded_rectangle((x,475,x+38,565), radius=13, fill=body, outline=outline, width=4)
+        d.arc((390,390,500,510),100,280,fill=glow,width=15)
+        d.ellipse((625,350,645,375), fill=(10,20,35))
+    # universal eye glints and species-colored magical accents
+    for sx,sy in ((365,270),(760,250),(700,330),(390,475)):
+        d.line((sx-12,sy,sx+12,sy),fill=glow,width=4); d.line((sx,sy-12,sx,sy+12),fill=glow,width=4)
     # tiny dumbbell and sparkle
     d.rounded_rectangle((710,405,855,430), radius=10, fill=(160,181,205))
     d.rounded_rectangle((700,385,730,450), radius=8, fill=(218,190,115))
