@@ -8,6 +8,7 @@ from world_systems_v9 import CONTINENTS, daily_offers, format_card
 from ai_world import NPCS, npc_reply, gemini_text
 from ai_living_world import CONTINENTS, initialize as initialize_living_world, generate_continent, continent_status, discover_location, player_locations, npc_chat, npc_list_for_player
 from card_renderer import make_character_card, make_info_card
+from pet_renderer import make_pet_training_card
 from map_renderer import make_world_map
 from progression_v14 import grant_exp
 from world_engine_v16 import initialize_v16, npc_autonomy_worker
@@ -58,9 +59,10 @@ async def admin(u,c):
     if u.effective_user.id!=OWNER_ID: return await u.message.reply_text('⛔ دسترسی مجاز نیست.')
     async with db.pool.acquire() as con: count=await con.fetchval('SELECT COUNT(*) FROM players'); chars=await con.fetchval('SELECT COUNT(*) FROM players WHERE character_name IS NOT NULL')
     await u.message.reply_text(f'👑 پنل مالک\nکل کاربران: {count}\nشخصیت‌های ساخته‌شده: {chars}\nدیتابیس: متصل')
-async def story_log_once(con,uid,entry):
-    found=await con.fetchval('SELECT 1 FROM story_journal WHERE telegram_id=$1 AND chapter=0 AND entry=$2 LIMIT 1',uid,entry)
-    if not found: await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,0,$2)',uid,entry)
+async def story_log_once(con,uid,entry,chapter=1):
+    # Idempotent journal writes; chapter 1 is stored as chapter 1 (not 0).
+    found=await con.fetchval('SELECT 1 FROM story_journal WHERE telegram_id=$1 AND chapter=$2 AND entry=$3 LIMIT 1',uid,chapter,entry)
+    if not found: await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,$2,$3)',uid,chapter,entry)
 
 async def on_cb(u,c):
     q=u.callback_query; uid=q.from_user.id; d=q.data or ''
@@ -466,9 +468,17 @@ async def on_cb(u,c):
                 await con.execute('UPDATE companions SET xp=$2,level=$3,bond=LEAST(100,bond+5) WHERE id=$1',pet['id'],new_xp,new_level)
                 updated=await con.fetchrow('SELECT * FROM companions WHERE id=$1',pet['id'])
                 remaining_gold=wallet['gold']-20
-        # V33: use the exact Hogen/Green Slime training artwork and edit the
-        # existing companion-card message instead of sending a second message.
-        image_path = Path(__file__).resolve().parent / 'assets' / 'slime_training_hogen.png'
+        # Choose artwork from the actual companion species, never from the
+        # account owner or a hard-coded default. Unknown species get a card
+        # rendered from their own species/name/stats instead of a wrong animal.
+        asset_dir = Path(__file__).resolve().parent / 'assets'
+        species_text = str(updated['species']).lower()
+        if any(k in species_text for k in ('گرگ نجوا','whisper_wolf','گرگ')):
+            image_path = asset_dir / 'whisper_wolf_training.png'
+        elif any(k in species_text for k in ('اسلایم سبز','mist_slime','اسلایم')):
+            image_path = asset_dir / 'slime_training_hogen.png'
+        else:
+            image_path = Path(make_pet_training_card(dict(updated), gold=remaining_gold))
         caption=(f"🏋️ تمرین همراه با موفقیت انجام شد!\n"
                  f"🐾 {updated['name']} — {updated['species']}\n"
                  f"⭐ سطح: {updated['level']} | رتبه: {updated['rank']}\n"
@@ -775,11 +785,14 @@ async def on_cb(u,c):
         return await say(q,'💎 تونل زیرزمینی کریستال\nنور آبی از دیواره‌ها می‌تابد. روی زمین ردّ پنجه و تکه‌های پوسته دیده می‌شود. راه مستقیم به تالار نگهبان می‌رسد؛ مسیر باریک سمت راست هم به لانه موجودات کوچک می‌رود. اینجا دیگر مسیر امن روستا نیست.',kb([[('🐾 بررسی ردّ پنجه‌ها','story:tracks')],[('⚔️ رفتن به تالار نگهبان','story:guardian')],[('↩️ بازگشت به چاه','story:well')],[('📔 دفترچه','story:journal')]]))
     if d=='story:tracks':
         async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            if stage<4: return await q.answer('اول باید تونل کریستالی را باز کنی.',show_alert=True)
             await story_log_once(con,uid,'در تونل کریستالی ردّ یک اسلایم کوچک را دنبال کردی؛ موجود از تو نمی‌ترسد اما هنوز اعتماد ندارد.')
         return await say(q,'ردّ پنجه‌ها به حفره‌ای گرم می‌رسد. یک اسلایم سبز کوچک پشت بلور پنهان شده؛ زخمی نیست و حالت دفاعی دارد. اگر با عجله نزدیک شوی فرار می‌کند. ابتدا آرام نزدیک شو یا خوراکی مناسب پیدا کن.',kb([[('🌿 نزدیک‌شدن آرام','story:slime_approach')],[('🎒 بررسی کوله‌پشتی','bag')],[('⬅️ تونل','story:tunnel')]]))
     if d=='story:slime_approach':
         async with db.pool.acquire() as con:
             stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            if stage<4: return await q.answer('برای رسیدن به این حفره، اول تونل را باز کن.',show_alert=True)
             bond=await con.fetchval("SELECT 1 FROM companions WHERE telegram_id=$1 AND species='اسلایم سبز' LIMIT 1",uid)
             if bond:
                 return await say(q,'اسلایم سبز همراه توست و از دیدنت آرام می‌شود.',kb([[('🐾 همراهان','pet')],[('💎 تونل','story:tunnel')]]))
@@ -820,6 +833,11 @@ async def on_cb(u,c):
         return await say(q,'روی کتیبه نوشته شده: «حافظه راه را نشان می‌دهد؛ پیوند نگهش می‌دارد؛ اراده در را می‌گشاید.» نگهبان دیگر دشمن به نظر نمی‌رسد؛ منتظر پاسخ توست.',kb([[('🗣️ پاسخ‌دادن','story:guardian_answer')],[('📔 دفترچه','story:journal')]]))
     if d=='story:guardian_answer':
         async with db.pool.acquire() as con:
+            stage=await con.fetchval('SELECT stage FROM story_progress WHERE telegram_id=$1',uid) or 0
+            if stage<4: return await q.answer('هنوز به تالار نگهبان نرسیده‌ای.',show_alert=True)
+            seen=await con.fetchval("SELECT 1 FROM story_journal WHERE telegram_id=$1 AND entry=$2 LIMIT 1",uid,'کتیبه می‌گوید سه شاخه مُهر نماد حافظه، پیوند و اراده‌اند.')
+            if not seen:
+                return await say(q,'نگهبان منتظر پاسخ توست، اما هنوز نوشته روی کتیبه را نخوانده‌ای. شاید بررسی آن کمک کند.',kb([[('🔍 بررسی کتیبه‌ها','story:inscription')],[('↩️ عقب‌نشینی','story:tunnel')]]))
             await con.execute('UPDATE story_progress SET stage=GREATEST(stage,5),chapter=GREATEST(chapter,1),updated_at=NOW() WHERE telegram_id=$1',uid)
             await story_log_once(con,uid,'به نگهبان گفتی برای فهمیدن راز جهان آمده‌ای، نه تصاحب آن. نگهبان راه تالار بیرونی را گشود.')
         return await say(q,'نگهبان چند لحظه خاموش می‌ماند. سپس زانو می‌زند و راه را باز می‌کند: «پس هنوز امیدی هست. این تنها نخستین دروازه بود، هوگن.» نامت را از کجا می‌داند؟ فصل نخست به پایان نزدیک شده، اما راز مُهر هنوز کامل نیست.',kb([[('📖 مرور ماجرا','story')],[('📔 دفترچه','story:journal')],[('🐾 همراهان','pet')],[('🌍 ادامه جهان','world')]]))
