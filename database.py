@@ -77,6 +77,15 @@ class Database:
 
             CREATE TABLE IF NOT EXISTS player_awakening (telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE, stage INT NOT NULL DEFAULT 0, awakened_at TIMESTAMPTZ);
 
+            -- Tracks the exact latest story/combat message a player may reply to.
+            CREATE TABLE IF NOT EXISTS story_reply_state (
+              telegram_id BIGINT PRIMARY KEY REFERENCES players(telegram_id) ON DELETE CASCADE,
+              prompt_message_id BIGINT NOT NULL,
+              prompt_kind TEXT NOT NULL CHECK(prompt_kind IN ('story','combat')),
+              prompt_key TEXT NOT NULL DEFAULT '',
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
             ALTER TABLE players ADD COLUMN IF NOT EXISTS pvp_wins INT NOT NULL DEFAULT 0;
             ALTER TABLE players ADD COLUMN IF NOT EXISTS pvp_losses INT NOT NULL DEFAULT 0;
             ALTER TABLE guilds ADD COLUMN IF NOT EXISTS rating INT NOT NULL DEFAULT 1000;
@@ -347,14 +356,25 @@ class Database:
     async def player(self,uid):
         async with self.pool.acquire() as c:
             r=await c.fetchrow('SELECT * FROM players WHERE telegram_id=$1',uid); return dict(r) if r else None
-    async def create_character(self,uid,name,race,cls):
+    async def create_character(self,uid,name,race,cls,talent_name,talent_rarity,talent_description):
+        """Create exactly one character per account; row lock serializes competing callbacks."""
         async with self.pool.acquire() as c:
             async with c.transaction():
-                await c.execute("UPDATE players SET character_name=$2,race=$3,class_name=$4,updated_at=NOW() WHERE telegram_id=$1",uid,name,race,cls)
+                player = await c.fetchrow('SELECT character_name FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                if not player:
+                    return False
+                if player['character_name']:
+                    return False
+                result = await c.execute("UPDATE players SET character_name=$2,race=$3,class_name=$4,updated_at=NOW() WHERE telegram_id=$1 AND character_name IS NULL",uid,name,race,cls)
+                if result != 'UPDATE 1':
+                    return False
                 await c.execute("INSERT INTO player_world(telegram_id) VALUES($1) ON CONFLICT DO NOTHING",uid)
                 await c.execute("INSERT INTO discoveries VALUES($1,'doria_village',NOW()) ON CONFLICT DO NOTHING",uid)
                 for code,n in [('starter_gear','لباس مبتدی'),('herb','گیاه دارویی')]:
                     await c.execute('INSERT INTO inventory(telegram_id,item_code,item_name,quantity) VALUES($1,$2,$3,1) ON CONFLICT(telegram_id,item_code) DO NOTHING',uid,code,n)
+                # Talent is committed atomically with the character and starter inventory.
+                await c.execute('INSERT INTO player_talents(telegram_id,talent_name,rarity,description) VALUES($1,$2,$3,$4) ON CONFLICT(telegram_id) DO NOTHING',uid,talent_name,talent_rarity,talent_description)
+                return True
     async def inventory(self,uid):
         async with self.pool.acquire() as c: return [dict(x) for x in await c.fetch('SELECT item_code,item_name,quantity FROM inventory WHERE telegram_id=$1 AND quantity>0 ORDER BY item_name',uid)]
     async def world(self,uid):

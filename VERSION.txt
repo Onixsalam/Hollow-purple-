@@ -1,3 +1,1 @@
-INFINITE WORLD V34
-Base: V33
-Updates: single-message photo panel navigation; Chapter I journal deduplication and completion state; HP and Mana potion purchase/use.
+46

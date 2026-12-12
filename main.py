@@ -21,8 +21,8 @@ from eldoria_v28 import initialize_v28, initialize_v29, handle as handle_eldoria
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 log=logging.getLogger('infinite_world'); db=Database()
-RACES={'human':'انسان','demon':'شیطان‌زاد','elf':'الف','dragonkin':'اژدهازاد','vampire':'خون‌آشام','beastkin':'جانورزاد','angel':'فرشته','undead':'نامیرا'}
-CLASSES={'mage':'جادوگر','warrior':'جنگجو','archer':'کماندار','assassin':'قاتل'}
+RACES={'human':'انسان','demon':'شیطان‌زاد','elf':'الف','dragonkin':'اژدهازاد','vampire':'خون‌آشام','beastkin':'جانورزاد','angel':'فرشته','undead':'نامیرا','dwarf':'کوتوله','spirit':'روح'}
+CLASSES={'mage':'جادوگر','warrior':'جنگجو','archer':'کماندار','assassin':'قاتل','healer':'درمانگر','summoner':'احضارگر'}
 
 def kb(rows): return K([[B(t,callback_data=d) for t,d in row] for row in rows])
 def home(): return kb([[('👤 پرونده شخصیت','profile'),('📊 وضعیت و آمار','status')],[('📖 داستان و دفترچه','story'),('🌍 ورود به جهان','world')],[('🗨️ گفتگو با NPC','npc'),('🐾 همراهان','pet')],[('🎒 کوله‌پشتی','bag'),('🛡️ تجهیزات','equipment')],[('⚔️ نبرد','fight'),('🌀 سیاه‌چال','dungeon')],[('✨ استعداد و مهارت','talent'),('🌟 بیداری','awakening')],[('🏰 گیلد','guild'),('🏪 بازار','market')],[('📜 مأموریت‌ها','quests'),('🗺️ اطلس جهان','world:atlas')],[('🏡 خانه','house'),('🧑‍🌾 مشاغل','jobs')],[('🏆 دستاوردها','achievements'),('🎁 جایزه روزانه','daily')],[('🧑‍🤝‍🧑 بازار بازیکنان','player_market')],[('⚙️ تنظیمات','settings')]])
@@ -31,6 +31,11 @@ def duel_actions(duel_id):
     return kb([[('⚔️ حمله عادی',f'duel:attack:{duel_id}'),('✨ مهارت‌ها',f'duel:skills:{duel_id}')],[('🛡️ دفاع',f'duel:guard:{duel_id}'),('📊 وضعیت',f'duel:status:{duel_id}')]])
 async def say(q,text,markup=None):
     """Edit the current panel; never spam a new message from inline navigation."""
+    try:
+        if markup and any((getattr(btn,'callback_data','') or '').startswith('story:encounter:') for row in markup.inline_keyboard for btn in row):
+            async with db.pool.acquire() as con:
+                await con.execute("INSERT INTO story_reply_state(telegram_id,prompt_message_id,prompt_kind,prompt_key) VALUES($1,$2,'combat','active_encounter') ON CONFLICT(telegram_id) DO UPDATE SET prompt_message_id=$2,prompt_kind='combat',prompt_key='active_encounter',updated_at=NOW()",q.from_user.id,q.message.message_id)
+    except Exception as exc: log.warning('Could not save combat reply target: %s',exc)
     try: await q.answer()
     except Exception: pass
     try:
@@ -52,9 +57,20 @@ async def start(u,c):
     x=u.effective_user; await db.ensure_player(x.id,x.username or '',x.first_name or '')
     p=await db.player(x.id)
     if not p['character_name']:
-        await u.message.reply_text('🌌 به INFINITE WORLD خوش آمدی!\n\nکلاس را انتخاب کن:',reply_markup=kb([[('🧙 جادوگر','newclass:mage'),('⚔️ جنگجو','newclass:warrior')],[('🏹 کماندار','newclass:archer'),('🗡️ قاتل','newclass:assassin')]])); return
+        await u.message.reply_text('🌌 به INFINITE WORLD خوش آمدی!\n\nکلاس را انتخاب کن:',reply_markup=kb([[('🧙 جادوگر','newclass:mage'),('⚔️ جنگجو','newclass:warrior')],[('🏹 کماندار','newclass:archer'),('🗡️ قاتل','newclass:assassin')],[('💚 درمانگر','newclass:healer'),('🔮 احضارگر','newclass:summoner')]])); return
     root=make_info_card('INFINITE WORLD',['جهان زنده منتظر توست.','داستان، نبرد، جادو، همراهان و اکتشاف در یک پنل.'],'THE WORLD BEYOND LIMITS')
     with open(root,'rb') as photo: await u.message.reply_photo(photo=photo,caption=f"🌌 خوش برگشتی، {p['character_name']}!",reply_markup=home())
+
+async def resetplayer_command(update, context):
+    if update.effective_user.id != OWNER_ID:
+        return await update.message.reply_text('⛔ فقط مالک ربات اجازه ریست بازیکن را دارد.')
+    if not context.args or not context.args[0].isdigit():
+        return await update.message.reply_text('روش استفاده: /resetplayer USER_ID\nنمونه: /resetplayer 123456789')
+    target=int(context.args[0])
+    exists=await db.pool.fetchval('SELECT 1 FROM players WHERE telegram_id=$1',target)
+    if not exists: return await update.message.reply_text('بازیکنی با این شناسه پیدا نشد.')
+    return await update.message.reply_text(f'⚠️ ریست کامل پیشرفت بازیکن {target}؟\nشخصیت، آیتم‌ها، همراهان، مأموریت‌ها و پیشرفت او پاک می‌شود. این کار قابل بازگشت نیست.',reply_markup=kb([[('✅ تأیید ریست','ownerreset:confirm:'+str(target)),('لغو','ownerreset:cancel')]]))
+
 async def admin(u,c):
     if u.effective_user.id!=OWNER_ID: return await u.message.reply_text('⛔ دسترسی مجاز نیست.')
     async with db.pool.acquire() as con: count=await con.fetchval('SELECT COUNT(*) FROM players'); chars=await con.fetchval('SELECT COUNT(*) FROM players WHERE character_name IS NOT NULL')
@@ -67,6 +83,82 @@ async def story_log_once(con,uid,entry,chapter=1):
 async def on_cb(u,c):
     q=u.callback_query; uid=q.from_user.id; d=q.data or ''
 
+    if d.startswith('ownerreset:'):
+        if uid != OWNER_ID: return await q.answer('فقط مالک اجازه دارد.',show_alert=True)
+        if d=='ownerreset:cancel': return await say(q,'عملیات ریست لغو شد.',back('home'))
+        if d.startswith('ownerreset:confirm:'):
+            try: target=int(d.rsplit(':',1)[1])
+            except ValueError: return await q.answer('شناسه نامعتبر است.',show_alert=True)
+            async with db.pool.acquire() as con:
+                async with con.transaction():
+                    old=await con.fetchrow('SELECT telegram_id FROM players WHERE telegram_id=$1 FOR UPDATE',target)
+                    if not old: return await q.answer('بازیکن پیدا نشد.',show_alert=True)
+                    # Preserve Telegram identity. Transfer leadership BEFORE removing memberships.
+                    # Guild hand-off: normalize all roles, then assign exactly one leader.
+                    led=await con.fetch("SELECT id FROM guilds WHERE leader_id=$1 FOR UPDATE",target)
+                    for g in led:
+                        successor=await con.fetchrow("SELECT telegram_id FROM guild_members WHERE guild_id=$1 AND telegram_id<>$2 ORDER BY joined_at,telegram_id LIMIT 1",g['id'],target)
+                        if successor:
+                            await con.execute("UPDATE guild_members SET role='member' WHERE guild_id=$1",g['id'])
+                            await con.execute("UPDATE guilds SET leader_id=$2 WHERE id=$1",g['id'],successor['telegram_id'])
+                            await con.execute("UPDATE guild_members SET role='leader' WHERE guild_id=$1 AND telegram_id=$2",g['id'],successor['telegram_id'])
+                        else:
+                            await con.execute("DELETE FROM guilds WHERE id=$1",g['id'])
+                    # Dungeon party hand-off also happens before deleting the player's membership.
+                    parties=await con.fetch("SELECT id FROM dungeon_parties WHERE leader_id=$1 FOR UPDATE",target)
+                    for party in parties:
+                        successor=await con.fetchval("SELECT telegram_id FROM dungeon_party_members WHERE party_id=$1 AND telegram_id<>$2 ORDER BY joined_at,telegram_id LIMIT 1",party['id'],target)
+                        if successor:
+                            await con.execute("UPDATE dungeon_parties SET leader_id=$2 WHERE id=$1",party['id'],successor)
+                        else:
+                            await con.execute("DELETE FROM dungeon_parties WHERE id=$1",party['id'])
+                    # Remove non-telegram_id ownership references explicitly.
+                    await con.execute("DELETE FROM market_listings WHERE seller_id=$1",target)
+                    await con.execute("DELETE FROM pvp_duels WHERE challenger_id=$1 OR target_id=$1 OR winner_id=$1",target)
+                    await con.execute("DELETE FROM player_bounties WHERE creator_id=$1 OR target_id=$1",target)
+                    # Remove the player from parties/guilds after leadership has been transferred.
+                    await con.execute("DELETE FROM dungeon_party_members WHERE telegram_id=$1",target)
+                    await con.execute("DELETE FROM guild_members WHERE telegram_id=$1",target)
+                    # Discover player-scoped tables and delete child tables before their FK parents.
+                    rows=await con.fetch("""
+                        SELECT DISTINCT c.table_schema,c.table_name
+                        FROM information_schema.columns c
+                        JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
+                        WHERE c.table_schema=current_schema() AND c.column_name='telegram_id'
+                          AND c.table_name <> 'players' AND t.table_type='BASE TABLE'
+                    """)
+                    table_names={r['table_name'] for r in rows}
+                    edges=await con.fetch("""
+                        SELECT child.relname AS child,parent.relname AS parent
+                        FROM pg_constraint fk
+                        JOIN pg_class child ON child.oid=fk.conrelid
+                        JOIN pg_namespace cn ON cn.oid=child.relnamespace
+                        JOIN pg_class parent ON parent.oid=fk.confrelid
+                        JOIN pg_namespace pn ON pn.oid=parent.relnamespace
+                        WHERE fk.contype='f' AND cn.nspname=current_schema() AND pn.nspname=current_schema()
+                    """)
+                    # Topological ordering: referencing child tables are deleted before FK parents.
+                    adjacency={t:set() for t in table_names}; indegree={t:0 for t in table_names}
+                    for edge in edges:
+                        child,parent=edge['child'],edge['parent']
+                        if child in table_names and parent in table_names and child!=parent and parent not in adjacency[child]:
+                            adjacency[child].add(parent); indegree[parent]+=1
+                    ordered=[]; ready=sorted(t for t in table_names if indegree[t]==0)
+                    while ready:
+                        table=ready.pop(0); ordered.append(table)
+                        for parent in sorted(adjacency[table]):
+                            indegree[parent]-=1
+                            if indegree[parent]==0: ready.append(parent); ready.sort()
+                    ordered.extend(sorted(table_names-set(ordered)))
+                    for table in ordered:
+                        if table in {'guild_members','dungeon_party_members'}: continue
+                        await con.execute(f'DELETE FROM \"{table}\" WHERE telegram_id=$1',target)
+                    # Reset player-owned counters and progression without deleting the Telegram account.
+                    await con.execute("UPDATE players SET character_name=NULL,race=NULL,class_name=NULL,level=1,exp=0,next_exp=100,hp=100,max_hp=100,mp=50,max_mp=50,str_stat=5,agi=5,vit=5,int_stat=5,wis=5,luk=5,gold=50,skill_points=3,pvp_wins=0,pvp_losses=0,is_dead=FALSE,death_count=0,title=NULL,updated_at=NOW() WHERE telegram_id=$1",target)
+                    await con.execute("INSERT INTO player_progression(telegram_id,unspent_attribute_points) VALUES($1,0) ON CONFLICT(telegram_id) DO UPDATE SET unspent_attribute_points=0",target)
+                    await con.execute("INSERT INTO player_world(telegram_id,region_code) VALUES($1,'doria_village') ON CONFLICT(telegram_id) DO UPDATE SET region_code='doria_village',updated_at=NOW()",target)
+                    await con.execute("INSERT INTO audit_log(actor_id,action,details) VALUES($1,'reset_player',jsonb_build_object('target',$2::text))",uid,target)
+            return await say(q,f'✅ پیشرفت بازیکن {target} ریست شد. حساب تلگرامی او حفظ شد و می‌تواند دوباره شخصیت بسازد.',back('home'))
     if d.startswith('gwar:'):
         _, action, raw_id = d.split(':', 2)
         war_id = int(raw_id)
@@ -92,14 +184,35 @@ async def on_cb(u,c):
         return await say(q, "⚔️ " + msg, back())
 
     if d.startswith('newclass:'):
-        cls=d.split(':')[1]; c.user_data['newclass']=cls
-        await say(q,'نژادت را انتخاب کن:',kb([[('انسان','newrace:human'),('شیطان‌زاد','newrace:demon')],[('الف','newrace:elf'),('اژدهازاد','newrace:dragonkin')],[('خون‌آشام','newrace:vampire'),('جانورزاد','newrace:beastkin')],[('فرشته','newrace:angel'),('نامیرا','newrace:undead')]])); return
+        cls=d.split(':',1)[1]
+        if cls not in CLASSES: return await q.answer('کلاس نامعتبر است.',show_alert=True)
+        c.user_data['newclass']=cls
+        await say(q,'نژادت را انتخاب کن:',kb([[('انسان','newrace:human'),('شیطان‌زاد','newrace:demon')],[('الف','newrace:elf'),('اژدهازاد','newrace:dragonkin')],[('خون‌آشام','newrace:vampire'),('جانورزاد','newrace:beastkin')],[('فرشته','newrace:angel'),('نامیرا','newrace:undead')],[('⛏️ کوتوله','newrace:dwarf'),('🌫️ روح','newrace:spirit')]])); return
     if d.startswith('newrace:'):
-        race=d.split(':')[1]; cls=c.user_data.get('newclass')
-        if not cls: return await say(q,'فرایند ساخت شخصیت منقضی شد؛ /start را بزن.')
-        p=await db.player(uid); name=(p['first_name'] or 'ماجراجو')[:30]
-        await db.create_character(uid,name,RACES[race],CLASSES[cls]); c.user_data.pop('newclass',None)
-        return await say(q,f'✅ شخصیت ساخته شد\nنام: {name}\nنژاد: {RACES[race]}\nکلاس: {CLASSES[cls]}\nسطح: ۱',home())
+        race=d.split(':',1)[1]; cls=c.user_data.get('newclass')
+        if not cls or cls not in CLASSES: return await say(q,'فرایند ساخت شخصیت منقضی شد؛ /start را بزن.')
+        if race not in RACES: return await q.answer('نژاد نامعتبر است.',show_alert=True)
+        p=await db.player(uid)
+        if not p: return await q.answer('پروفایل بازیکن پیدا نشد؛ دوباره /start را بزن.',show_alert=True)
+        if p.get('character_name'):
+            c.user_data.pop('newclass',None)
+            return await say(q,'شخصیتت قبلاً ساخته شده است؛ برای جلوگیری از بازنویسی ناخواسته، ساخت دوباره متوقف شد.',home())
+        name=(p['first_name'] or 'ماجراجو')[:30]
+        talents={
+          'جادوگر':('VOID SPARK','Rare','توان جادویی: افزایش آسیب جادویی در تمرین.'),
+          'جنگجو':('IRON HEART','Rare','استقامت رزمی: افزایش آسیب ضربات نزدیک‌برد.'),
+          'کماندار':('EAGLE SIGHT','Rare','دید دقیق: افزایش کارایی حملات دوربرد.'),
+          'قاتل':('SHADOW TRACE','Rare','رد سایه: افزایش کارایی ضربات سریع.'),
+          'درمانگر':('LIFE WEAVER','Rare','بافت زندگی: مهارت‌های پشتیبانی درمان بیشتری انجام می‌دهند.'),
+          'احضارگر':('PACT CALLER','Rare','پیوند احضار: نیروی قراردادها در مهارت‌های احضار تقویت می‌شود.')
+        }
+        tname,trarity,tdesc=talents[CLASSES[cls]]
+        created=await db.create_character(uid,name,RACES[race],CLASSES[cls],tname,trarity,tdesc)
+        if not created:
+            c.user_data.pop('newclass',None)
+            return await say(q,'شخصیت قبلاً ساخته شده یا پروفایل پیدا نشد؛ ساخت دوباره متوقف شد.',home())
+        c.user_data.pop('newclass',None)
+        return await say(q,f'✅ شخصیت ساخته شد\nنام: {name}\nنژاد: {RACES[race]}\nکلاس: {CLASSES[cls]}\nاستعداد ذاتی: {tname}\nسطح: ۱',home())
     p=await db.player(uid)
     if not p or not p['character_name']: return await say(q,'ابتدا /start را بزن و شخصیت بساز.')
 
@@ -109,12 +222,19 @@ async def on_cb(u,c):
             'جادوگر': ('VOID SPARK', 'Rare', 'در نبرد تمرینی، آسیب جادویی پایه +۳.'),
             'جنگجو': ('IRON HEART', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.'),
             'کماندار': ('EAGLE SIGHT', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.'),
-            'قاتل': ('SHADOW TRACE', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.')
+            'قاتل': ('SHADOW TRACE', 'Rare', 'در نبرد تمرینی، آسیب پایه +۳.'),
+            'درمانگر': ('LIFE WEAVER', 'Rare', 'مهارت‌های درمانی ۵ واحد درمان بیشتر انجام می‌دهند.'),
+            'احضارگر': ('PACT CALLER', 'Rare', 'مهارت‌های احضار ۳ واحد آسیب بیشتر وارد می‌کنند.')
         }
-        name, rarity, desc = talent_data.get(p['class_name'], talent_data['جادوگر'])
+        talent_entry = talent_data.get(p['class_name'])
+        if not talent_entry:
+            return await say(q, 'کلاس شخصیتت معتبر نیست؛ برای بررسی اطلاعات با مالک ربات تماس بگیر.', back())
+        name, rarity, desc = talent_entry
         async with db.pool.acquire() as con:
             await con.execute("""INSERT INTO player_talents(telegram_id,talent_name,rarity,description)
-              VALUES($1,$2,$3,$4) ON CONFLICT(telegram_id) DO NOTHING""", uid, name, rarity, desc)
+              VALUES($1,$2,$3,$4)
+              ON CONFLICT(telegram_id) DO UPDATE SET talent_name=EXCLUDED.talent_name,rarity=EXCLUDED.rarity,description=EXCLUDED.description
+              WHERE player_talents.talent_name IS DISTINCT FROM EXCLUDED.talent_name""", uid, name, rarity, desc)
             row = await con.fetchrow('SELECT talent_name,rarity,description FROM player_talents WHERE telegram_id=$1', uid)
         return await say(q, f"✨ استعداد ذاتی\nنام: {row['talent_name']}\nدرجه: {row['rarity']}\nاثر فعال: {row['description']}\n\nاستعداد ذاتی با کلاس فعلی هماهنگ است.", back())
 
@@ -123,7 +243,9 @@ async def on_cb(u,c):
             'جادوگر': [('arcane_bolt','گلوله آرکانی','۸ مانا','ضربه جادویی قوی'),('mana_guard','سپر مانا','۸ مانا','بازیابی ۱۸ HP')],
             'جنگجو': [('heavy_strike','ضربه سنگین','۵ مانا','ضربه نزدیک‌برد قوی'),('guard_stance','حالت دفاعی','۵ مانا','بازیابی ۱۵ HP')],
             'کماندار': [('precise_shot','تیر دقیق','۶ مانا','ضربه دوربرد دقیق'),('quick_step','گام سریع','۴ مانا','ضربه سریع و بازیابی ۸ HP')],
-            'قاتل': [('shadow_cut','برش سایه','۶ مانا','ضربه سریع'),('vanish','محو شدن','۵ مانا','ضربه و بازیابی ۱۰ HP')]
+            'قاتل': [('shadow_cut','برش سایه','۶ مانا','ضربه سریع'),('vanish','محو شدن','۵ مانا','ضربه و بازیابی ۱۰ HP')],
+            'درمانگر': [('life_mend','ترمیم زندگی','۷ مانا','بازیابی ۲۵ HP'),('purifying_light','نور پالاینده','۹ مانا','بازیابی ۳۵ HP')],
+            'احضارگر': [('spirit_bolt','گلوله روح','۷ مانا','ضربه احضاری'),('pact_guard','نگهبان پیمان','۸ مانا','بازیابی ۲۰ HP')]
         }
         entries = catalog.get(p['class_name'], catalog['جادوگر'])
         async with db.pool.acquire() as con:
@@ -142,12 +264,16 @@ async def on_cb(u,c):
         return await say(q, '\n'.join(lines), kb(buttons))
 
     if d.startswith('skill:learn:'):
+        if p.get('is_dead'):
+            return await q.answer('شخصیتت از پا افتاده؛ ابتدا باید احیا شوی.',show_alert=True)
         code=d.split(':',2)[2]
         catalog = {
             'جادوگر': {'arcane_bolt':('گلوله آرکانی','magic','ضربه جادویی قوی'), 'mana_guard':('سپر مانا','support','بازیابی ۱۸ HP')},
             'جنگجو': {'heavy_strike':('ضربه سنگین','attack','ضربه نزدیک‌برد قوی'), 'guard_stance':('حالت دفاعی','support','بازیابی ۱۵ HP')},
             'کماندار': {'precise_shot':('تیر دقیق','attack','ضربه دوربرد دقیق'), 'quick_step':('گام سریع','support','ضربه سریع و بازیابی ۸ HP')},
-            'قاتل': {'shadow_cut':('برش سایه','attack','ضربه سریع'), 'vanish':('محو شدن','support','ضربه و بازیابی ۱۰ HP')}
+            'قاتل': {'shadow_cut':('برش سایه','attack','ضربه سریع'), 'vanish':('محو شدن','support','ضربه و بازیابی ۱۰ HP')},
+            'درمانگر': {'life_mend':('ترمیم زندگی','support','بازیابی ۲۵ HP'), 'purifying_light':('نور پالاینده','support','بازیابی ۳۵ HP')},
+            'احضارگر': {'spirit_bolt':('گلوله روح','magic','ضربه احضاری'), 'pact_guard':('نگهبان پیمان','support','بازیابی ۲۰ HP')}
         }
         skill=catalog.get(p['class_name'],{}).get(code)
         if not skill: return await q.answer('این مهارت برای کلاس تو نیست.', show_alert=True)
@@ -162,10 +288,19 @@ async def on_cb(u,c):
         return await say(q,f'✅ مهارت «{skill[0]}» یاد گرفته شد.\nحالا می‌توانی از صفحه مهارت‌ها یا هنگام تمرین از آن استفاده کنی.',back('skills'))
 
     if d.startswith('skill:use:'):
+        if p.get('is_dead'):
+            return await q.answer('شخصیتت از پا افتاده؛ ابتدا باید احیا شوی.',show_alert=True)
         code=d.split(':',2)[2]
-        costs={'arcane_bolt':8,'mana_guard':8,'heavy_strike':5,'guard_stance':5,'precise_shot':6,'quick_step':4,'shadow_cut':6,'vanish':5}
-        heal={'mana_guard':18,'guard_stance':15,'quick_step':8,'vanish':10}
-        base={'arcane_bolt':18,'heavy_strike':17,'precise_shot':16,'quick_step':13,'shadow_cut':19,'vanish':15,'mana_guard':0,'guard_stance':0}
+        class_skills={
+            'جادوگر':{'arcane_bolt','mana_guard'}, 'جنگجو':{'heavy_strike','guard_stance'},
+            'کماندار':{'precise_shot','quick_step'}, 'قاتل':{'shadow_cut','vanish'},
+            'درمانگر':{'life_mend','purifying_light'}, 'احضارگر':{'spirit_bolt','pact_guard'}
+        }
+        if code not in class_skills.get(p['class_name'],set()):
+            return await q.answer('این مهارت با کلاس فعلی شخصیتت سازگار نیست.',show_alert=True)
+        costs={'arcane_bolt':8,'mana_guard':8,'heavy_strike':5,'guard_stance':5,'precise_shot':6,'quick_step':4,'shadow_cut':6,'vanish':5,'life_mend':7,'purifying_light':9,'spirit_bolt':7,'pact_guard':8}
+        heal={'mana_guard':18,'guard_stance':15,'quick_step':8,'vanish':10,'life_mend':25,'purifying_light':35,'pact_guard':20}
+        base={'arcane_bolt':18,'heavy_strike':17,'precise_shot':16,'quick_step':13,'shadow_cut':19,'vanish':15,'mana_guard':0,'guard_stance':0,'life_mend':0,'purifying_light':0,'spirit_bolt':18,'pact_guard':0}
         async with db.pool.acquire() as con:
             async with con.transaction():
                 known=await con.fetchval('SELECT 1 FROM player_skills WHERE telegram_id=$1 AND skill_code=$2',uid,code)
@@ -173,12 +308,13 @@ async def on_cb(u,c):
                 cur=await con.fetchrow('SELECT hp,max_hp,mp FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
                 cost=costs[code]
                 if cur['mp']<cost: return await q.answer(f'برای این مهارت {cost} مانا لازم است.',show_alert=True)
-                newhp=min(cur['max_hp'],cur['hp']+heal.get(code,0))
+                newhp=min(cur['max_hp'],cur['hp']+heal.get(code,0)+(5 if p['class_name']=='درمانگر' and code in ('life_mend','purifying_light') else 0))
                 newmp=cur['mp']-cost
                 damage=0
                 if base[code]:
-                    stat=p['int_stat'] if code=='arcane_bolt' else (p['agi'] if code in ('precise_shot','quick_step','shadow_cut','vanish') else p['str_stat'])
-                    damage=base[code]+stat+3
+                    stat=p['int_stat'] if code in ('arcane_bolt','spirit_bolt') else (p['agi'] if code in ('precise_shot','quick_step','shadow_cut','vanish') else p['str_stat'])
+                    pact_bonus = 3 if p['class_name']=='احضارگر' and code=='spirit_bolt' else 0
+                    damage=base[code]+stat+3+pact_bonus
                     awake=await con.fetchval('SELECT stage FROM player_awakening WHERE telegram_id=$1',uid) or 0
                     if awake: damage=int(damage*1.2)
                     enemy_hp=random.randint(20,35)
@@ -641,13 +777,15 @@ async def on_cb(u,c):
         if d=='world:search':
             async with db.pool.acquire() as con:
                 enc=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1',uid)
-                if enc: return await say(q,f"⚔️ هنوز درگیر {enc['creature_name']} هستی.\n❤️ سلامت دشمن: {enc['hp']}/{enc['max_hp']}\n\nحرکت بعدی را انتخاب کن.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
+                if enc: return await say(q,f"⚔️ هنوز درگیر {enc['creature_name']} هستی.\n❤️ سلامت دشمن: {enc['hp']}/{enc['max_hp']}\n\nحرکت بعدی را انتخاب کن.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🤝 حمله دو جانبه','story:encounter:dual'),('🛡️ دفاع همراه','story:encounter:cover')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
                 species=random.choice([('mist_slime','اسلایم مه‌آلود',24),('whisper_wolf','گرگ نجوا',32),('ruin_beetle','سوسک ویرانه',38)])
                 await con.execute('INSERT INTO story_encounters(telegram_id,creature_code,creature_name,hp,max_hp,region_code) VALUES($1,$2,$3,$4,$4,$5)',uid,species[0],species[1],species[2],w['code'])
-            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\n\n👹 سلامت دشمن: {species[2]}/{species[2]}\n❤️ سلامت تو: {p['hp']}/{p['max_hp']}\n\nموجود راهت را سد می‌کند و حرکاتت را زیر نظر دارد. انتخاب حرکت با توست.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
+            return await say(q,f"🌫️ صدای خش‌خش از میان پوشش گیاهی بلند می‌شود.\nیک {species[1]} ظاهر شده!\n\n👹 سلامت دشمن: {species[2]}/{species[2]}\n❤️ سلامت تو: {p['hp']}/{p['max_hp']}\n\nموجود راهت را سد می‌کند و حرکاتت را زیر نظر دارد. انتخاب حرکت با توست.",kb([[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🤝 حمله دو جانبه','story:encounter:dual'),('🛡️ دفاع همراه','story:encounter:cover')],[('🔎 بررسی دشمن','story:encounter:inspect')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
         return await say(q,'برای ماجراجویی، محیط را بررسی کن یا مسیر فرعی را جست‌وجو کن.',back('world'))
     if d.startswith('story:encounter:') and d.split(':')[2] != 'tame':
         action=d.split(':')[2]
+        if await db.pool.fetchval('SELECT is_dead FROM players WHERE telegram_id=$1',uid):
+            return await q.answer('شخصیتت از پا افتاده؛ ابتدا باید احیا شوی.',show_alert=True)
         async with db.pool.acquire() as con:
             async with con.transaction():
                 e=await con.fetchrow('SELECT * FROM story_encounters WHERE telegram_id=$1 FOR UPDATE',uid)
@@ -658,7 +796,7 @@ async def on_cb(u,c):
                 if action=='inspect':
                     weakness={'mist_slime':'حرارت و ضربه‌های پی‌درپی ساختار ژله‌ای آن را ناپایدار می‌کند.','whisper_wolf':'پس از یورش سریع، برای لحظه‌ای تعادلش را از دست می‌دهد.','ruin_beetle':'زره جلویی سخت است؛ پهلوهایش هنگام چرخش آسیب‌پذیرترند.'}.get(e['creature_code'],'الگوی حرکتی آن هنوز ناشناخته است.')
                     return await say(q,f"🔎 بررسی دشمن: {e['creature_name']}\nرتبه: E | ❤️ سلامت: {e['hp']}/{e['max_hp']}\n\n{weakness}\n\nحرکت بعدی را با توجه به رفتارش انتخاب کن.",kb([[('⚔️ حمله','story:encounter:attack'),('✨ مهارت','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 تلاش برای پیوند','story:encounter:tame')],[('🏃 عقب‌نشینی','story:encounter:run')]]))
-                if action not in ('attack','skill','guard','dodge','pet','void'):
+                if action not in ('attack','skill','guard','dodge','pet','void','dual','cover'):
                     return await q.answer('حرکت نامعتبر است.',show_alert=True)
                 current_hp=int(p['hp']); max_hp=int(p['max_hp']); mp=int(p['mp'])
                 base=max(4,int(p['str_stat'])+int(p['int_stat'])//2+random.randint(1,5))
@@ -682,6 +820,25 @@ async def on_cb(u,c):
                     await con.execute('UPDATE companions SET hp=$2,max_hp=GREATEST(max_hp,30+level*5) WHERE id=$1',pet['id'],pet_hp)
                     player_text=f"🐾 {pet['name']} به فرمانت حمله می‌کند و {dmg} آسیب وارد می‌کند."
                     pet_note=f'\n🩹 آسیب همراه: {pet_loss} | سلامت همراه: {pet_hp}/{pet["max_hp"]}'
+                elif action in ('dual','cover'):
+                    pet=await con.fetchrow('SELECT * FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1 FOR UPDATE',uid)
+                    if not pet: return await q.answer('برای این حرکت باید همراه فعالی داشته باشی.',show_alert=True)
+                    if int(pet['hp'])<=0: return await q.answer('همراهت بیهوش است و فعلاً نمی‌تواند همکاری کند.',show_alert=True)
+                    if action=='dual':
+                        pet_dmg=max(3,int(pet['level'])*3+int(pet['bond'])//10+random.randint(2,6))
+                        dmg=base+pet_dmg
+                        player_text=f'⚔️ تو حمله می‌کنی و {pet["name"]} هم‌زمان از پهلو یورش می‌برد؛ آسیب همراه: {pet_dmg}.'
+                        pet_loss=random.randint(1,3)
+                        await con.execute('UPDATE companions SET hp=GREATEST(0,hp-$2) WHERE id=$1',pet['id'],pet_loss)
+                        pet_note=f'\n🐾 همراه در حمله دوطرفه شرکت کرد؛ سلامت او: {max(0,int(pet["hp"])-pet_loss)}/{pet["max_hp"]}'
+                    else:
+                        dmg=base
+                        defended=True
+                        pet_loss=random.randint(2,5)
+                        pet_hp=max(0,int(pet['hp'])-pet_loss)
+                        await con.execute('UPDATE companions SET hp=$2 WHERE id=$1',pet['id'],pet_hp)
+                        player_text=f'⚔️ تو حمله می‌کنی و {pet["name"]} جلوی ضدحمله را می‌گیرد.'
+                        pet_note=f'\n🛡️ همراه به‌جای تو ضربه را دریافت کرد؛ سلامت همراه: {pet_hp}/{pet["max_hp"]}'
                 elif action=='attack':
                     dmg=base
                     player_text=random.choice(['با یک ضربه حساب‌شده به پهلوی دشمن می‌زنی.','قدم کوتاهی به جلو برمی‌داری و حمله‌ات را روی شکاف زره متمرکز می‌کنی.','ضربه‌ات به هدف می‌رسد و موجود چند قدم عقب می‌رود.'])
@@ -712,12 +869,16 @@ async def on_cb(u,c):
                 else:
                     enemy_text=random.choice(['👹 دشمن از فرصت استفاده می‌کند و با حرکتی ناگهانی ضدحمله می‌زند.','👹 موجود غرش کوتاهی می‌کند و به سمتت یورش می‌آورد.','👹 پنجه یا زره دشمن از کنار دفاعت عبور می‌کند و به تو می‌رسد.'])
                 enemy_attack=max(0,enemy_attack-int(p['vit'])//5)
-                nhp=max(1,current_hp-enemy_attack)
+                nhp=max(0,current_hp-enemy_attack)
+                if nhp<=0:
+                    await con.execute('UPDATE players SET hp=0,is_dead=TRUE,death_count=death_count+1 WHERE telegram_id=$1',uid)
+                    await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
+                    return await say(q,f'☠️ از پا افتادی و نبرد را باختی.\n{player_text}\n{enemy_text}\n🩸 آسیب دریافتی: {enemy_attack}\n\n❤️ سلامت: 0/{max_hp}\nبرای احیا به درمانگاه شهر یا کمک یک بازیکن نیاز داری.',kb([[('✨ احیا با ۱۰۰ طلا','story:revive')],[('📖 دفترچه داستان','story')],[('🌍 بازگشت به جهان','world')]]))
                 await con.execute('UPDATE players SET hp=$2 WHERE telegram_id=$1',uid,nhp)
                 weakened=ehp<=max(8,int(e['max_hp'])//3)
                 await con.execute('UPDATE story_encounters SET hp=$2,weakened=$3 WHERE telegram_id=$1',uid,ehp,weakened)
                 reaction=random.choice(['موجود با تردید عقب می‌کشد، اما هنوز آماده حمله است.','چنگال‌هایش را روی خاک می‌کشد و دوباره حالت تهاجمی می‌گیرد.','چشم‌هایش برای لحظه‌ای روی حرکات تو قفل می‌شود.'])
-        buttons=[[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🔎 بررسی دشمن','story:encounter:inspect')]]
+        buttons=[[('⚔️ حمله عادی','story:encounter:attack'),('✨ مهارت ویژه','story:encounter:skill')],[('🛡️ دفاع','story:encounter:guard'),('💨 جاخالی','story:encounter:dodge')],[('🐾 حمله همراه','story:encounter:pet'),('🌌 قدرت خلأ','story:encounter:void')],[('🤝 حمله دو جانبه','story:encounter:dual'),('🛡️ دفاع همراه','story:encounter:cover')],[('🔎 بررسی دشمن','story:encounter:inspect')]]
         if weakened: buttons.append([('🐾 تلاش برای پیوند','story:encounter:tame')])
         buttons.append([('🏃 عقب‌نشینی','story:encounter:run')])
         status='🟢 دشمن ضعیف شده؛ اکنون فرصت تلاش برای پیوند داری.' if weakened else '⚠️ هنوز برای پیوند به اندازه کافی ضعیف نشده است.'
@@ -738,6 +899,16 @@ async def on_cb(u,c):
                 await con.execute("INSERT INTO companion_actions(companion_id,telegram_id,action,details) VALUES($1,$2,'tamed',$3)",pet['id'],uid,e['region_code'])
                 await con.execute('DELETE FROM story_encounters WHERE telegram_id=$1',uid)
         return await say(q,f"🐾 پیوند برقرار شد! {name} به همراهانت پیوست.\nاین همراه را در طبیعت پیدا کردی و با تلاش خودت به دست آوردی.",kb([[('🐾 پرونده همراه','pet')],[('🌍 ادامه جهان','world')]]))
+    if d=='story:revive':
+        async with db.pool.acquire() as con:
+            async with con.transaction():
+                row=await con.fetchrow('SELECT gold,max_hp,is_dead FROM players WHERE telegram_id=$1 FOR UPDATE',uid)
+                if not row or not row['is_dead']: return await q.answer('نیازی به احیا نداری.',show_alert=True)
+                cost= min(100,int(row['gold']))
+                if cost<100: return await q.answer('برای احیا ۱۰۰ طلا لازم داری.',show_alert=True)
+                hp=max(1,int(row['max_hp'])//3)
+                await con.execute('UPDATE players SET gold=gold-100,hp=$2,is_dead=FALSE WHERE telegram_id=$1',uid,hp)
+        return await say(q,f'✨ درمانگر تو را احیا کرد. سلامت: {hp}/{row["max_hp"]} | هزینه: ۱۰۰ طلا',kb([[('🌍 بازگشت به جهان','world')]]))
     if d=='story':
         async with db.pool.acquire() as con:
             await con.execute('INSERT INTO story_progress(telegram_id,chapter,stage) VALUES($1,0,0) ON CONFLICT DO NOTHING',uid)
@@ -747,30 +918,51 @@ async def on_cb(u,c):
             talent=await con.fetchval('SELECT talent_name FROM player_talents WHERE telegram_id=$1',uid)
             decisions=await con.fetch('SELECT decision_key,choice FROM story_decisions WHERE telegram_id=$1 AND chapter=1 ORDER BY id',uid)
             active_pet=await con.fetchrow('SELECT name,species FROM companions WHERE telegram_id=$1 AND active=TRUE ORDER BY id LIMIT 1',uid)
+            await con.execute("INSERT INTO story_reply_state(telegram_id,prompt_message_id,prompt_kind,prompt_key) VALUES($1,$2,'story','free_choice') ON CONFLICT(telegram_id) DO UPDATE SET prompt_message_id=$2,prompt_kind='story',prompt_key='free_choice',updated_at=NOW()",uid,q.message.message_id)
         cname=(origin['character_name'] if origin and origin['character_name'] else 'ماجراجو')
         race=(origin['race'] if origin and origin['race'] else 'unknown')
         cls=(origin['class_name'] if origin and origin['class_name'] else 'unknown')
         race_fa=RACES.get(race,race); cls_fa=CLASSES.get(cls,cls)
-        title='فصل اول: زمزمه‌های الدوریا — داستان شخصی '+cname
+        race_key=next((k for k,v in RACES.items() if v==race),race)
+        class_key=next((k for k,v in CLASSES.items() if v==cls),cls)
+        title='فصل اول: شکاف نخستین — مسیر شخصی '+cname
         if st['stage']==0:
-            lines=[f'🌫️ سپیده‌دمی سرد در حاشیه الدوریا؛ {cname}، {race_fa} و {cls_fa}، با گذشته‌ای که هنوز همه‌اش را به یاد نمی‌آورد، کنار چاه روستا به هوش می‌آید.',
-                   'پیرمردی کنار چاه ایستاده؛ نگاهش ابتدا به نشانه‌های نژاد تو و سپس به ابزار و شیوه حرکتت می‌افتد.',
-                   (f'✨ استعداد ثبت‌شده‌ات، {talent}، برای لحظه‌ای زیر پوستت می‌درخشد.' if talent else 'درونت نیرویی ناشناخته تکان می‌خورد؛ هنوز نامش را نمی‌دانی.'),
-                   (f'🐾 همراهت {active_pet["name"]} ({active_pet["species"]}) از پشت سرت مراقب پیرمرد است.' if active_pet else 'فعلاً همراهی نداری؛ اما ردّ پنجه‌ای کوچک کنار چاه دیده می‌شود.'),
-                   'پیرمرد می‌گوید: «این مُهر برای هرکس یک خاطره را بیدار می‌کند. قبل از آن‌که نشانش بدهم، بگو با چه نیتی آمده‌ای.»']
+            race_openings={
+              'human':f'🌆 آژیرهای شهر مرزی هم‌زمان خاموش می‌شوند. {cname}، در میان مردمی که سایه‌هایشان از بدنشان جدا شده، تنها کسی است که می‌تواند حرکت سایه‌ها را ببیند.',
+              'demon':f'🔥 در دشت خاکستر، مُهرهای زنجیرشده یکی‌یکی می‌شکنند. {cname} صدایی را می‌شنود که نام خاندان‌های فراموش‌شده را زمزمه می‌کند.',
+              'elf':f'🌳 جنگل کهن ناگهان همه صداهایش را از دست می‌دهد. {cname} تنها کسی است که می‌تواند زمزمه درختان خاموش را در ریشه‌ها دنبال کند.',
+              'dragonkin':f'🐉 از دهانه آتشفشان خاموش، نوری از زیر سنگ‌ها می‌تابد. با نزدیک‌شدن {cname}، سنگ‌ها به ضربان قلبی باستانی پاسخ می‌دهند.',
+              'vampire':f'🌙 در شهری بی‌پنجره، ناقوس نیمه‌شب در روشنایی روز به صدا درمی‌آید. {cname} رد بویی را دنبال می‌کند که دیگران قادر به حس‌کردنش نیستند.',
+              'beastkin':f'🐾 جانوران دشت ناگهان در یک جهت فرار می‌کنند. {cname} از روی ردپاها می‌فهمد چیزی زیر زمین حرکت می‌کند.',
+              'angel':f'☀️ یکی از برج‌های سپید سقوط می‌کند، اما هیچ صدایی شنیده نمی‌شود. {cname} پیامی را میان پرتوهای شکسته نور می‌بیند.',
+              'undead':f'⚰️ ناقوس گورستانی متروک نام {cname} را از میان سنگ‌ها صدا می‌زند؛ با این تفاوت که هیچ‌کس آن نام را روی هیچ قبری ننوشته است.',
+              'dwarf':f'⛏️ معدن باستانی زیر پایت فرو می‌ریزد. {cname} میان گردوغبار و زنگ‌های اضطراری، راهی به تالاری می‌یابد که در نقشه‌ها وجود ندارد.',
+              'spirit':f'🌫️ {cname} در شهری بیدار می‌شود که مردم از کنار او عبور می‌کنند؛ سایه‌ای بی‌صاحب روی دیوار، نشانی از هویت گمشده‌اش دارد.'}
+            class_events={
+              'mage':'نقش‌های جادویی در هوا پدیدار می‌شوند و مسیرهایی را نشان می‌دهند که با چشم عادی دیده نمی‌شوند.',
+              'warrior':'ردّ سپرهای شکسته و جای پای یک صف نظامی، به میدان نبردی بی‌جنازه می‌رسد.',
+              'archer':'پرهای سیاه روی زمین، مسیر باد را برخلاف جهت طبیعی‌اش دنبال می‌کنند.',
+              'assassin':'سه قفل باز شده‌اند، اما هیچ دری شکسته نیست؛ کسی پیش از تو از اینجا عبور کرده است.',
+              'healer':'درمانگاه موقت پر از بیمارانی است که زخم‌هایشان با داروی معمولی بسته نمی‌شود؛ یکی از آن‌ها هنوز می‌تواند حرف بزند.',
+              'summoner':'دایره‌ای از قراردادهای نیمه‌سوخته روی زمین مانده است؛ یکی از نام‌های محوشده به نیروی تو پاسخ می‌دهد.'}
+            opening=race_openings.get(race_key,f'🌌 در مرز دو قلمرو، شکافی بی‌صدا باز می‌شود و {cname} نخستین شاهد آن است.')
+            class_event=class_events.get(class_key,'نشانه‌ای ناشناخته در مسیرت ظاهر می‌شود.')
+            lines=[opening,class_event,
+                   (f'✨ استعداد «{talent}» واکنش نشان می‌دهد؛ نشانه‌ای روی زمین با نیروی تو هم‌نوا می‌شود.' if talent else '✨ نیروی درونی‌ات هنوز نامی ندارد، اما به شکاف واکنش نشان می‌دهد.'),
+                   (f'🐾 همراهت {active_pet["name"]} ({active_pet["species"]}) کنار تو موضع می‌گیرد.' if active_pet else '🐾 در گل‌ولای، ردّ موجودی ناشناس دیده می‌شود؛ هنوز همراهی نداری.'),
+                   'سه راه پیش روی توست: دنبال‌کردن نشانه، کمک به بازماندگان، یا نزدیک‌شدن به شکاف. هیچ‌کس نمی‌تواند نتیجه انتخابت را از پیش بداند.']
         else:
             lines=[f'📍 پیشرفت شخصی {cname}: فصل {st["chapter"]+1}، مرحله {st["stage"]}.',f'نژاد: {race_fa} | کلاس: {cls_fa} | استعداد: {talent or "هنوز ثبت نشده"}.']
             if active_pet: lines.append(f'همراه فعال: {active_pet["name"]} — {active_pet["species"]}.')
         if decisions: lines.append('🧭 تصمیم‌های ثبت‌شده: '+ '، '.join(f"{x['decision_key']}={x['choice']}" for x in decisions[-3:]))
         lines += ['']+[f"یادداشت: {x['entry']}" for x in entries]
-        buttons=[[('🗣️ نزدیک‌شدن به پیرمرد','story:elder')],[('👁️ بررسی مُهر','story:seal')],[('🧭 اطراف روستا','world:inspect')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]
-        if st['stage']==0 and not any(x['decision_key']=='opening_intent' for x in decisions): buttons.insert(0,[('🛡️ نیت من: محافظت','story:choice:protect'),('🔍 نیت من: کشف حقیقت','story:choice:truth')]); buttons.insert(1,[('👑 نیت من: قدرت','story:choice:power')])
+        buttons=[[('🧭 دنبال‌کردن نشانه','story:choice:truth')],[('🛟 کمک به بازماندگان','story:choice:protect')],[('🌌 نزدیک‌شدن به شکاف','story:choice:power')],[('📔 دفترچه ماجرا','story:journal')],[('⬅️ منو','home')]]
         return await say(q,title+'\n\n'+'\n'.join(lines),kb(buttons))
     if d.startswith('story:choice:'):
         choice=d.split(':',2)[2]
-        choices={'protect':('محافظت','پیرمرد با شنیدن نیتت آرام‌تر می‌شود؛ مُهر را طوری نگه می‌دارد که بتوانی از آن دفاع کنی.','نگهبانان مسیر در ادامه داستان اعتماد اولیه بیشتری نشان می‌دهند.'),
-                 'truth':('کشف حقیقت','پیرمرد لبخند محوی می‌زند؛ می‌گوید مُهر فقط به کسی پاسخ می‌دهد که پرسش درست داشته باشد.','سرنخ‌های مربوط به تاریخ مُهر در دفترچه برجسته می‌شوند.'),
-                 'power':('قدرت','نگاه پیرمرد سرد می‌شود؛ هشدار می‌دهد که مُهر به اراده پاسخ می‌دهد، نه طمع.','ساکنان محتاط‌تر برخورد می‌کنند؛ مسیر اثبات شایستگی برایت مهم‌تر می‌شود.')}
+        choices={'protect':('کمک به بازماندگان','به‌جای نزدیک‌شدن به شکاف، راه خروج گروهی از بازماندگان را باز می‌کنی. چند نفر چهره‌ات را به خاطر می‌سپارند.','بازماندگان نجات‌یافته می‌توانند بعداً پناه، اطلاعات یا کمک فراهم کنند.'),
+                 'truth':('دنبال‌کردن نشانه','نقش‌های روی زمین را بررسی می‌کنی و ردّ انرژی را تا دیواره‌ای ترک‌خورده دنبال می‌کنی.','یک سرنخ اکتشافی در دفترچه ثبت می‌شود و مسیرهای مخفی بعدی می‌توانند آشکار شوند.'),
+                 'power':('نزدیک‌شدن به شکاف','به شکاف نزدیک می‌شوی؛ فشار ناشناخته‌ای پاسخ می‌دهد و موجودات اطراف محتاط می‌شوند.','نگهبانان و موجودات منطقه در برخوردهای بعدی نسبت به تو محتاط‌تر خواهند بود.')}
         if choice not in choices: return await q.answer('این انتخاب معتبر نیست.',show_alert=True)
         label,body,effect=choices[choice]
         async with db.pool.acquire() as con:
@@ -778,8 +970,9 @@ async def on_cb(u,c):
                 await con.execute("INSERT INTO story_decisions(telegram_id,chapter,decision_key,choice,consequence) VALUES($1,1,'opening_intent',$2,$3) ON CONFLICT(telegram_id,chapter,decision_key) DO NOTHING",uid,choice,effect)
                 saved=await con.fetchval("SELECT choice FROM story_decisions WHERE telegram_id=$1 AND chapter=1 AND decision_key='opening_intent'",uid)
                 if saved!=choice: return await q.answer('این تصمیم قبلاً ثبت شده و قابل تغییر نیست.',show_alert=True)
+                await con.execute('UPDATE story_progress SET stage=GREATEST(stage,1),chapter=GREATEST(chapter,1),updated_at=NOW() WHERE telegram_id=$1',uid)
                 await story_log_once(con,uid,'نیت آغازین را انتخاب کردی: '+label+' — '+body)
-        return await say(q,'🧭 انتخابت ثبت شد: '+label+'\n\n'+body+'\n\n'+effect,kb([[('ادامه گفت‌وگو با پیرمرد','story:elder')],[('📖 داستان من','story')]]))
+        return await say(q,'🧭 انتخابت ثبت شد: '+label+'\n\n'+body+'\n\n'+effect+'\n\nاکنون می‌توانی تصمیم بعدی را با ریپلای آزاد به همین پیام بنویسی.',kb([[('📖 ادامه داستان شخصی','story')],[('🌍 ورود به جهان','world')]]))
     if d=='story:journal':
         async with db.pool.acquire() as con: rows=await con.fetch('SELECT chapter,entry,created_at FROM story_journal WHERE telegram_id=$1 ORDER BY id DESC LIMIT 20',uid)
         return await say(q,'📔 دفترچه ماجرا\n'+('\n'.join('• '+r['entry'] for r in rows) if rows else 'هنوز چیزی ثبت نشده است.'),back('story'))
@@ -894,7 +1087,7 @@ async def on_cb(u,c):
                 return await say(q,'نگهبان منتظر پاسخ توست، اما هنوز نوشته روی کتیبه را نخوانده‌ای. شاید بررسی آن کمک کند.',kb([[('🔍 بررسی کتیبه‌ها','story:inscription')],[('↩️ عقب‌نشینی','story:tunnel')]]))
             await con.execute('UPDATE story_progress SET stage=GREATEST(stage,5),chapter=GREATEST(chapter,1),updated_at=NOW() WHERE telegram_id=$1',uid)
             await story_log_once(con,uid,'به نگهبان گفتی برای فهمیدن راز جهان آمده‌ای، نه تصاحب آن. نگهبان راه تالار بیرونی را گشود.')
-        return await say(q,'نگهبان چند لحظه خاموش می‌ماند. سپس زانو می‌زند و راه را باز می‌کند: «پس هنوز امیدی هست. این تنها نخستین دروازه بود، هوگن.» نامت را از کجا می‌داند؟ فصل نخست به پایان نزدیک شده، اما راز مُهر هنوز کامل نیست.',kb([[('📖 مرور ماجرا','story')],[('📔 دفترچه','story:journal')],[('🐾 همراهان','pet')],[('🌍 ادامه جهان','world')]]))
+        return await say(q,'نگهبان چند لحظه خاموش می‌ماند و سپس راه را باز می‌کند: «پس هنوز امیدی هست. این تنها نخستین دروازه بود.» نگاهش روی نشانه‌ای که همراه خود آورده‌ای ثابت می‌ماند. راز شکاف هنوز کامل آشکار نشده است.',kb([[('📖 مرور ماجرا','story')],[('📔 دفترچه','story:journal')],[('🐾 همراهان','pet')],[('🌍 ادامه جهان','world')]]))
     if d=='quests':
         async with db.pool.acquire() as con:
             rows=await con.fetch('SELECT q.*,pq.progress,pq.completed FROM quests q LEFT JOIN player_quests pq ON pq.quest_code=q.code AND pq.telegram_id=$1 ORDER BY q.code',uid)
@@ -1885,11 +2078,16 @@ async def npc_group_worker(app):
                     prompt=(f'یک مکالمه زنده و طبیعی فارسی بین دو NPC بازی فانتزی بساز؛ هر کدام شخصیت و هدف خودش را داشته باشد، به حرف قبلی پاسخ دهد و موضوع را ادامه دهد.\n{a[1]} و {b[1]}\nوضعیت روز: {state_text}\nگفتگوی قبلی: {(mem["dialogue"] if mem else "امروز تازه همدیگر را دیده‌اند.")}\nحداکثر ۷۰ کلمه. فقط دیالوگ با نام گوینده. هیچ معامله، جایزه یا تغییر وضعیت بازی را ادعا نکن.')
                     line=await gemini_text(prompt)
                     if line:
-                        await app.bot.send_message(chat_id=r['chat_id'],text='🗨️ '+line)
-                        async with con.transaction():
-                            await con.execute('INSERT INTO npc_group_log(chat_id,message) VALUES($1,$2)',r['chat_id'],line)
-                            await con.execute('INSERT INTO npc_world_memory(npc_a,npc_b,topic,dialogue) VALUES($1,$2,$3,$4)',a[0],b[0],'گفتگوی شهری',line)
-                            await con.execute("UPDATE npc_daily_state SET energy=GREATEST(0,energy-2),updated_at=NOW(),activity='گفت‌وگو با ساکنان' WHERE npc_code IN ($1,$2)",a[0],b[0])
+                        try:
+                            await app.bot.send_message(chat_id=r['chat_id'],text='🗨️ '+line)
+                        except Exception as send_error:
+                            log.warning('NPC group send failed for %s: %s',r['chat_id'],send_error)
+                        else:
+                            async with con.transaction():
+                                await con.execute('INSERT INTO npc_group_log(chat_id,message) VALUES($1,$2)',r['chat_id'],line)
+                                await con.execute('INSERT INTO npc_world_memory(npc_a,npc_b,topic,dialogue) VALUES($1,$2,$3,$4)',a[0],b[0],'گفتگوی شهری',line)
+                                await con.execute("UPDATE npc_daily_state SET energy=GREATEST(0,energy-2),updated_at=NOW(),activity='گفت‌وگو با ساکنان' WHERE npc_code IN ($1,$2)",a[0],b[0])
+                    # Always advance this group's schedule so a blocked group cannot retry every 30 seconds.
                     await con.execute("UPDATE npc_group_settings SET next_post_at=NOW()+($2||' minutes')::interval WHERE chat_id=$1",r['chat_id'],r['interval_minutes'])
         except asyncio.CancelledError: raise
         except Exception: log.exception('NPC group worker failed')
@@ -2004,7 +2202,66 @@ async def worldtalk_command(update, context):
 
 async def free_text_handler(update, context):
     uid=update.effective_user.id; message=(update.message.text or '').strip()
-    if not message or message.startswith('/'): return
+    if not message or message.startswith('/'):
+        return
+    replied=update.message.reply_to_message
+    if replied and replied.from_user and replied.from_user.is_bot:
+        p=await db.player(uid)
+        if p and p.get('character_name'):
+            async with db.pool.acquire() as con:
+                state=await con.fetchrow('SELECT prompt_message_id,prompt_kind,prompt_key FROM story_reply_state WHERE telegram_id=$1',uid)
+                if not state or not state['prompt_message_id'] or int(state['prompt_message_id'])!=int(replied.message_id):
+                    return await update.message.reply_text('این پیام، درخواست فعال داستان یا نبرد تو نیست. آخرین پیام فعال را ریپلای کن.')
+                if p.get('is_dead'):
+                    return await update.message.reply_text('☠️ شخصیتت از پا افتاده؛ ابتدا باید احیا شوی.')
+                if state['prompt_kind']=='combat':
+                    txt=message.casefold()
+                    talent=await con.fetchval('SELECT talent_name FROM player_talents WHERE telegram_id=$1',uid)
+                    talent_text=str(talent or '').strip().casefold()
+                    if (talent_text and talent_text in txt) or 'قدرت ویژه' in txt:
+                        action='void' if talent_text in ('void sovereign','void spark','فرمانروای خلأ') else 'skill'
+                    elif any(x in txt for x in ('قدرت خلأ','فرمانروای خلأ','void sovereign','void spark')): action='void'
+                    elif any(x in txt for x in ('حمله دو جانبه','حمله مشترک','باهم حمله','با هم حمله')): action='dual'
+                    elif any(x in txt for x in ('دفاع همراه','همراهم دفاع','از من دفاع')): action='cover'
+                    elif any(x in txt for x in ('حمله همراه','فقط همراه')): action='pet'
+                    elif any(x in txt for x in ('جاخالی','فرار از ضربه')): action='dodge'
+                    elif any(x in txt for x in ('دفاع','گارد')): action='guard'
+                    elif any(x in txt for x in ('عقب‌نشینی','فرار')): action='run'
+                    else: action='attack'
+                    # Reuse the exact validated battle callback path; no extra confirmation button.
+                    class _Msg:
+                        photo = getattr(replied, 'photo', None)
+                        message_id = replied.message_id
+                        async def reply_text(self, *a, **k): return await update.message.reply_text(*a, **k)
+                    class _Query:
+                        data='story:encounter:'+action
+                        from_user=update.effective_user
+                        message=_Msg()
+                        async def answer(self, *a, **k): return None
+                        async def edit_message_text(self, text, reply_markup=None, **kwargs): return await replied.edit_text(text, reply_markup=reply_markup, **kwargs)
+                        async def edit_message_caption(self, caption, reply_markup=None, **kwargs): return await replied.edit_caption(caption=caption, reply_markup=reply_markup, **kwargs)
+                    from types import SimpleNamespace
+                    return await on_cb(SimpleNamespace(callback_query=_Query(), effective_user=update.effective_user, effective_chat=update.effective_chat), context)
+                if state['prompt_kind']=='story':
+                    choice=message[:500]
+                    low=choice.casefold()
+                    if any(k in low for k in ('کمک','نجات','محافظت','درمان')):
+                        consequence='بازماندگان نجات‌یافته در ادامه مسیر می‌توانند اطلاعات و پشتیبانی فراهم کنند.'
+                        flag='saved_survivors'
+                    elif any(k in low for k in ('حمله','تهدید','زور','شکاف','قدرت')):
+                        consequence='نگهبانان منطقه محتاط‌تر می‌شوند و نشانه‌های قدرت در مسیرهای بعدی آشکارتر خواهند شد.'
+                        flag='aggressive_approach'
+                    elif any(k in low for k in ('دنبال','بررسی','تحقیق','ردپا','نشانه')):
+                        consequence='یک سرنخ اکتشافی ثبت شد و در ادامه امکان بازشدن مسیر فرعی وجود دارد.'
+                        flag='investigation_clue'
+                    else:
+                        consequence='تصمیم تو در دفترچه ثبت شد؛ شخصیت‌ها و رویدادهای بعدی می‌توانند بر اساس آن واکنش نشان دهند.'
+                        flag='free_choice_'+str(int(update.message.message_id))
+                    await con.execute('INSERT INTO story_decisions(telegram_id,chapter,decision_key,choice,consequence) VALUES($1,1,$2,$3,$4) ON CONFLICT(telegram_id,chapter,decision_key) DO UPDATE SET choice=EXCLUDED.choice,consequence=EXCLUDED.consequence',uid,flag,choice,consequence)
+                    await con.execute("UPDATE story_progress SET flags=COALESCE(flags,'{}'::jsonb) || jsonb_build_object($2::text,jsonb_build_object('choice',$3::text,'consequence',$4::text)),updated_at=NOW() WHERE telegram_id=$1",uid,flag,choice,consequence)
+                    await con.execute('INSERT INTO story_journal(telegram_id,chapter,entry) VALUES($1,1,$2)',uid,'تصمیم: '+choice[:250]+' | پیامد: '+consequence)
+                    await con.execute('DELETE FROM story_reply_state WHERE telegram_id=$1',uid)
+                    return await update.message.reply_text('📖 تصمیم ثبت شد.\n'+consequence+'\nبرای ادامه، دوباره بخش داستان را باز کن.')
     code=context.user_data.get('talking_npc')
     if not code: return
     p=await db.player(uid)
@@ -2015,11 +2272,11 @@ async def free_text_handler(update, context):
         rel=await con.fetchval('SELECT affinity FROM story_npc_relationships WHERE telegram_id=$1 AND npc_code=$2',uid,code) or 0
     prompt=f"بازیکن {p['character_name']} در {world} است. NPC={code}. رابطه={rel}. به حرف بازیکن طبیعی، شخصیت‌محور و در چارچوب جهان فانتزی پاسخ بده. اگر درباره چیزی که نمی‌دانی سؤال شد، ادعای قطعی نساز. متن بازیکن: {message}"
     reply=await npc_reply(code,p['character_name'],world,list(reversed(hist)),prompt)
-    if not reply: reply='NPC لحظه‌ای سکوت می‌کند و به اطراف نگاه می‌کند. کمی بعد دوباره امتحان کن.'
+    if not reply: reply='NPC لحظه‌ای سکوت می‌کند و به اطراف نگاه می‌کند.'
     async with db.pool.acquire() as con:
-        await con.execute('INSERT INTO npc_chat_history(telegram_id,npc_code,speaker,message) VALUES($1,$2,$3,$4),($1,$2,$5,$6)',uid,code,'player',message,'npc',reply)
-        await con.execute("INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,$2,1,$3) ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=story_npc_relationships.affinity+1,last_topic=$3",uid,code,message[:100])
-    await update.message.reply_text(reply,reply_markup=kb([[('ادامه گفتگو','npc:'+code)],[('📖 دفترچه داستان','story')],[('خروج از گفتگو','endtalk')]]))
+        await con.execute("INSERT INTO npc_chat_history(telegram_id,npc_code,speaker,message) VALUES($1,$2,'player',$3),($1,$2,'npc',$4)",uid,code,message[:500],reply[:1000])
+        await con.execute('INSERT INTO story_npc_relationships(telegram_id,npc_code,affinity,last_topic) VALUES($1,$2,1,$3) ON CONFLICT(telegram_id,npc_code) DO UPDATE SET affinity=LEAST(100,story_npc_relationships.affinity+1),last_topic=EXCLUDED.last_topic',uid,code,message[:100])
+    await update.message.reply_text(reply)
 
 async def endtalk_callback(update, context):
     q=update.callback_query; context.user_data.pop('talking_npc',None)
@@ -2045,6 +2302,6 @@ async def post_shutdown(app):
 def run():
     if not BOT_TOKEN: raise RuntimeError('BOT_TOKEN در متغیرهای Railway تنظیم نشده است.')
     app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CommandHandler('livingworld',livingworld_command)); app.add_handler(CommandHandler('worlddiscover',worlddiscover_command)); app.add_handler(CommandHandler('worldnpcs',worldnpcs_command)); app.add_handler(CommandHandler('worldtalk',worldtalk_command)); app.add_handler(CommandHandler('endtalk',endtalk_command)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler)); app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('hunt',hunt_command)); app.add_handler(CommandHandler('bestiary',bestiary_command)); app.add_handler(CommandHandler('contract',contract_command)); app.add_handler(CommandHandler('contract_accept',contract_accept_command)); app.add_handler(CommandHandler('contract_claim',contract_claim_command)); app.add_handler(CommandHandler('eventjoin',eventjoin_command)); app.add_handler(CommandHandler('eventstatus',eventstatus_command)); app.add_handler(CommandHandler('eventclaim',eventclaim_command)); app.add_handler(CommandHandler('eventattack',eventattack_command)); app.add_handler(CommandHandler('craft',craft_v18_command)); app.add_handler(CommandHandler('prices',prices_command)); app.add_handler(CommandHandler('worldevents',worldevents_command)); app.add_handler(CommandHandler('petcapture',petcapture_command)); app.add_handler(CommandHandler('petname',petname_command)); app.add_handler(CommandHandler('petactive',petactive_command)); app.add_handler(CommandHandler('petlist',petlist_command)); app.add_handler(CommandHandler('partycreate',partycreate_command)); app.add_handler(CommandHandler('allocate',allocate_command)); app.add_handler(CommandHandler('partyjoin',partyjoin_command)); app.add_handler(CommandHandler('partystart',partystart_command)); app.add_handler(CommandHandler('partystatus',party_status_command)); app.add_handler(CommandHandler('partyattack',partyattack_command)); app.add_handler(CommandHandler('partyguard',partyguard_command)); app.add_handler(CommandHandler('partyheal',partyheal_command)); app.add_handler(CommandHandler('map',map_command)); app.add_handler(CommandHandler('travel',travel_command)); app.add_handler(CommandHandler('where',where_command)); app.add_handler(CommandHandler('npcs',npcsim_command)); app.add_handler(CommandHandler('quests',quests_command)); app.add_handler(CommandHandler('questaccept',quest_accept_command)); app.add_handler(CommandHandler('questclaim',quest_claim_command)); app.add_handler(CommandHandler('card',card_command)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_action_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CommandHandler('talknpc',talknpc_command)); app.add_handler(CommandHandler('npcbuy',npc_buy_command)); app.add_handler(CommandHandler('alliance',alliance_command)); app.add_handler(CommandHandler('territory',territory_command)); app.add_handler(CommandHandler('npcgroup',npcgroup_command)); app.add_handler(CommandHandler('npcstatus',npcstatus_command)); app.add_handler(CommandHandler('events',events_command)); app.add_handler(CommandHandler('eventcreate',eventcreate_command)); app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(CommandHandler('livingworld',livingworld_command)); app.add_handler(CommandHandler('worlddiscover',worlddiscover_command)); app.add_handler(CommandHandler('worldnpcs',worldnpcs_command)); app.add_handler(CommandHandler('worldtalk',worldtalk_command)); app.add_handler(CommandHandler('endtalk',endtalk_command)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler)); app.add_handler(CommandHandler('start',start)); app.add_handler(CommandHandler('hunt',hunt_command)); app.add_handler(CommandHandler('bestiary',bestiary_command)); app.add_handler(CommandHandler('contract',contract_command)); app.add_handler(CommandHandler('contract_accept',contract_accept_command)); app.add_handler(CommandHandler('contract_claim',contract_claim_command)); app.add_handler(CommandHandler('eventjoin',eventjoin_command)); app.add_handler(CommandHandler('eventstatus',eventstatus_command)); app.add_handler(CommandHandler('eventclaim',eventclaim_command)); app.add_handler(CommandHandler('eventattack',eventattack_command)); app.add_handler(CommandHandler('craft',craft_v18_command)); app.add_handler(CommandHandler('prices',prices_command)); app.add_handler(CommandHandler('worldevents',worldevents_command)); app.add_handler(CommandHandler('petcapture',petcapture_command)); app.add_handler(CommandHandler('petname',petname_command)); app.add_handler(CommandHandler('petactive',petactive_command)); app.add_handler(CommandHandler('petlist',petlist_command)); app.add_handler(CommandHandler('partycreate',partycreate_command)); app.add_handler(CommandHandler('allocate',allocate_command)); app.add_handler(CommandHandler('partyjoin',partyjoin_command)); app.add_handler(CommandHandler('partystart',partystart_command)); app.add_handler(CommandHandler('partystatus',party_status_command)); app.add_handler(CommandHandler('partyattack',partyattack_command)); app.add_handler(CommandHandler('partyguard',partyguard_command)); app.add_handler(CommandHandler('partyheal',partyheal_command)); app.add_handler(CommandHandler('map',map_command)); app.add_handler(CommandHandler('travel',travel_command)); app.add_handler(CommandHandler('where',where_command)); app.add_handler(CommandHandler('npcs',npcsim_command)); app.add_handler(CommandHandler('quests',quests_command)); app.add_handler(CommandHandler('questaccept',quest_accept_command)); app.add_handler(CommandHandler('questclaim',quest_claim_command)); app.add_handler(CommandHandler('card',card_command)); app.add_handler(CommandHandler('admin',admin)); app.add_handler(CommandHandler('resetplayer',resetplayer_command)); app.add_handler(CommandHandler('duel',duel_command)); app.add_handler(CommandHandler('sell',sell_command)); app.add_handler(CommandHandler('rank',rank_command)); app.add_handler(CommandHandler('guildrank',guildrank_command)); app.add_handler(CommandHandler('guildwar',guildwar_action_command)); app.add_handler(CommandHandler('bounty',bounty_command)); app.add_handler(CommandHandler('bounties',bounties_command)); app.add_handler(CommandHandler('asknpc',asknpc_command)); app.add_handler(CommandHandler('talknpc',talknpc_command)); app.add_handler(CommandHandler('npcbuy',npc_buy_command)); app.add_handler(CommandHandler('alliance',alliance_command)); app.add_handler(CommandHandler('territory',territory_command)); app.add_handler(CommandHandler('npcgroup',npcgroup_command)); app.add_handler(CommandHandler('npcstatus',npcstatus_command)); app.add_handler(CommandHandler('events',events_command)); app.add_handler(CommandHandler('eventcreate',eventcreate_command)); app.add_handler(CallbackQueryHandler(on_cb))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 if __name__=='__main__': run()
